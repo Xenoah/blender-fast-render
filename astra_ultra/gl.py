@@ -211,7 +211,37 @@ def probe():
         return False, str(exc)
 
 
-def _geometry(tri, nmat):
+def _texture_data(data, mat, triangle_count):
+    """Validate all addresses on the host before exposing them to the SSBOs."""
+    from .cpu import _rows
+
+    uv = data.get("uv")
+    tex = data.get("tex")
+    if not np.any(mat[:,10:12]):
+        return np.empty((0,6), np.float32), np.empty((0,4), np.float32)
+    if uv is None or tex is None:
+        raise ValueError("Textured material requires UVs and texels")
+    uv = _rows(uv, 6)
+    tex = _rows(tex, 4)
+    if len(uv) != triangle_count or len(tex) > 16777216:
+        raise ValueError("Invalid UV count or texture buffer exceeds 16,777,216 texels")
+    for m in mat:
+        if m[10] == 0 and m[11] == 0:
+            continue
+        offset, width, height = int(m[0]), int(m[10]), int(m[11])
+        if (offset != m[0] or width != m[10] or height != m[11]
+                or min(width, height) < 1 or offset < 0 or offset + width*height > len(tex)):
+            raise ValueError("Invalid texture address")
+    return uv, tex
+
+
+def _texture_buffers(tex, limit):
+    # Two 128 MiB SSBOs can hold a 4096x4096 RGBA32F image without quantization.
+    split = limit // 16
+    return tex[:split], tex[split:]
+
+
+def _geometry(tri, nmat, uv):
     from .cpu import gl_bvh
 
     if len(tri) and (np.any(tri[:, 18] < 0) or np.any(tri[:, 18] >= nmat)):
@@ -248,7 +278,7 @@ def _geometry(tri, nmat):
         block[:, 7] = v[:, 9]
         block[:, 11:19] = v[:, 10:18]
         block[:, 19] = 0
-    return nodes, packed
+    return nodes, packed, uv[order] if uv.size else uv
 
 
 def _draw(gl, data, progress, cancel):
@@ -272,7 +302,10 @@ def _draw(gl, data, progress, cancel):
         if size > limit:
             raise RuntimeError(f"Scene buffer needs {size} B, OpenGL limit {limit} B. Use CPU.")
     check(len(tri) * 80)
-    nodes, packed = _geometry(tri, len(mat))
+    uv, tex = _texture_data(data, mat, len(tri))
+    first, second = _texture_buffers(tex, limit)
+    check(second.nbytes)
+    nodes, packed, uv = _geometry(tri, len(mat), uv)
     if cancel.is_set():
         raise InterruptedError
     gl.compile()
@@ -280,10 +313,11 @@ def _draw(gl, data, progress, cancel):
     chunk = min(8, max(1, 32//(1+depth)), max(1,24//max(1,len(lights))))
     out = np.empty((h, w, 4), np.float32)
     scratch = np.empty((side*side, 4), np.float32)
-    ids = (U * 5)()
+    buffers = (nodes, packed, mat, lights, scratch, uv, first, second)
+    ids = (U * len(buffers))()
     gl.fn("GenBuffers", None, I, P)(len(ids), ids)
     ssbo = 0x90D2
-    for index, arr in enumerate((nodes, packed, mat, lights, scratch)):
+    for index, arr in enumerate(buffers):
         check(arr.nbytes)
         gl.bind(ssbo, ids[index])
         # Leave room for one complete record even if this array is empty.
@@ -292,6 +326,8 @@ def _draw(gl, data, progress, cancel):
                   0x88E4 if index != 4 else 0x88E9)
         gl.base(ssbo, index, ids[index])
         gl.check("upload")
+    # glGetBufferSubData reads the generic target, independent of indexed bindings.
+    gl.bind(ssbo, ids[4])
     gl.batch(2, w, spp, len(lights), len(nodes))
     gl.fn("Uniform4fv", None, I, I, P)(3, 6, cam.ctypes.data)
     gl.check("uniforms")

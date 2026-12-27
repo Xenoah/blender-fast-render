@@ -18,7 +18,7 @@ def library():
         raise RuntimeError("Astra requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x060300:
+    if dll.astra_version() != 0x06030001:
         raise RuntimeError("Mismatched Astra library. Reinstall the complete Blender add-on")
     return dll
 
@@ -54,14 +54,22 @@ def render(data, progress):
     w, h = data['w'], data['h']
     tri, mat, light = [_rows(data[k], n) for k, n in [('tri', 24), ('mat', 12), ('light', 16)]]
     cam = _rows(np.reshape(data['cam'], (1, 24)), 24)
+    uv, tex = data.get('uv'), data.get('tex')
+    if tex is None or len(tex) == 0:
+        uv = tex = np.empty(0, dtype=np.float32)
+    else:
+        uv, tex = _rows(uv, 6), _rows(tex, 4)
+        if len(uv) != len(tri):
+            raise ValueError('Astra needs one UV row per triangle')
     fields = [w, h, data['samples'], data['bounces'], data['tile'], data['threads'],
-              data['seed'], len(tri), len(mat), len(light)]
+              data['seed'], len(tri), len(mat), len(light), len(tex),
+              int(data.get('exact_shadows', False))]
     if any(not 0 <= int(v) <= 0xffffffff for v in fields) or not 0 < w*h <= 268435456:
         raise ValueError("Invalid scene dimensions or render settings")
     config = np.asarray(fields, dtype=np.uint32)
     output = np.empty((h, w, 4), dtype=np.float32)
     fn = lib.astra_render
-    fn.argtypes = [C.c_void_p] * 6 + [_CALLBACK]
+    fn.argtypes = [C.c_void_p] * 8 + [_CALLBACK]
     fn.restype = C.c_int
     errors = []
 
@@ -73,7 +81,7 @@ def render(data, progress):
             errors.append(exc)
             return 1
 
-    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, output)), check)
+    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, uv, tex, output)), check)
     if errors:
         raise errors[0]
     if status == 1:

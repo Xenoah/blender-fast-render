@@ -17,6 +17,7 @@ fn fresnel(c: f32, f0: V) -> V {
 
 pub struct Material {
     base: V,
+    textured: bool,
     emit: V,
     alpha: f32,
     trans: f32,
@@ -41,6 +42,7 @@ impl Material {
         };
         Self {
             base,
+            textured: m[10] > 0.,
             emit: V::of(&m[4..]),
             alpha: m[7].clamp(0.07, 1.).powi(2),
             trans,
@@ -199,6 +201,8 @@ pub struct Scene<'a> {
     pub lights: Vec<Light>,
     pub cam: &'a [f32; 24],
     pub bounces: u32,
+    pub atlas: Option<crate::textures::Atlas<'a>>,
+    pub exact_shadows: bool,
 }
 impl Scene<'_> {
     pub fn sample(&self, x: usize, y: usize, mut stream: Stream) -> (V, f32) {
@@ -237,7 +241,17 @@ impl Scene<'_> {
                 break;
             };
             let tri = &self.mesh.raw[h.index];
-            let m = &self.mats[tri[18] as usize];
+            let id = tri[18] as usize;
+            let mut m = &self.mats[id];
+            let sampled;
+            if m.textured {
+                sampled = self
+                    .atlas
+                    .as_ref()
+                    .expect("missing material atlas")
+                    .material(id, h);
+                m = &sampled;
+            }
             let p = ray.o + ray.d * h.t;
             let a = V::of(tri);
             let g = (V::of(&tri[3..]) - a).cross(V::of(&tri[6..]) - a).unit();
@@ -260,6 +274,7 @@ impl Scene<'_> {
                 // For several lights use a single, weighted reservoir of
                 // unoccluded contributions. A chosen candidate with probability
                 // w / total gets total / w, so visibility is unbiased in expectation.
+                // Keep the first source separate on camera hits to reduce variance.
                 // Independent stream keeps the BSDF dimensions stable.
                 let mut reservoir = stream.shadow_stream();
                 let mut total = 0.;
@@ -276,7 +291,8 @@ impl Scene<'_> {
                         1.
                     };
                     let contribution = bsdf * radiance * mis;
-                    if self.lights.len() <= 2
+                    if self.exact_shadows
+                        || self.lights.len() <= 2
                         || (depth == 0 && std::ptr::eq(light, &self.lights[0]))
                     {
                         if self

@@ -15,19 +15,95 @@ def _shader(datablock, output):
     return None
 
 
-def _material(mat, warnings):
+class _Textures:
+    """Deduplicated, bottom-up RGBA atlas. Texel offsets are exact float32 integers."""
+    def __init__(self):
+        self.cache = {}
+        self.parts = []
+        self.count = 0
+
+    def read(self, image):
+        if image in self.cache:
+            return self.cache[image]
+        if image is None or image.source not in {'FILE', 'GENERATED'}:
+            raise ValueError('Requires a single loaded image or generated texture')
+        w,h = image.size
+        n = w*h
+        if not n or len(image.pixels) != 4*n:
+            raise ValueError(f'Cannot read RGBA pixels for {image.name}')
+        if self.count+n > 16777216:
+            raise ValueError('Scene exceeds the 16,777,216 texel limit')
+        space = image.colorspace_settings.name
+        if not image.is_float and space not in ('sRGB','Non-Color','Raw','Linear','Linear Rec.709'):
+            raise ValueError(f'Unsupported byte image color space {space}')
+        pixels = np.empty(n*4, np.float32)
+        image.pixels.foreach_get(pixels)
+        rgba = pixels.reshape(n,4)
+        if not np.isfinite(rgba).all():
+            raise ValueError(f'Invalid pixels in {image.name}')
+        # Blender exposes byte-backed pixels normalized but still encoded.
+        # Float buffers (including EXR) are already scene-linear or raw data.
+        if not image.is_float and space == 'sRGB':
+            for i in range(0,n,262144):
+                rgb = rgba[i:i+262144,:3]
+                rgb[:] = np.where(rgb <= .04045, rgb/12.92, ((rgb+.055)/1.055)**2.4)
+        descriptor = (self.count,w,h)
+        self.cache[image] = descriptor
+        self.parts.append(rgba)
+        self.count += n
+        return descriptor
+
+    def packed(self):
+        if not self.parts:
+            return None
+        return self.parts[0] if len(self.parts)==1 else np.concatenate(self.parts)
+
+
+def _base_map(socket, textures, uv_name, warnings):
+    link = socket.links[0]
+    node = link.from_node
+    if node.type != 'TEX_IMAGE' or link.from_socket.name != 'Color':
+        raise ValueError('Base Color requires a direct Image Texture Color link')
+    if not uv_name:
+        raise ValueError('Missing render UV map')
+    if node.projection != 'FLAT' or node.extension != 'REPEAT':
+        raise ValueError('Image textures require Flat projection and Repeat extension')
+    if node.interpolation != 'Linear':
+        warnings.add('Image textures use bilinear filtering')
+    vector = node.inputs['Vector']
+    if vector.is_linked:
+        source = vector.links[0]
+        mapping = source.from_node
+        if mapping.type not in {'UVMAP','TEX_COORD'} or source.from_socket.name != 'UV':
+            raise ValueError('Image Texture requires the active render UV map')
+        if getattr(mapping,'from_instancer',False) or getattr(mapping,'uv_map','') not in ('',uv_name):
+            raise ValueError('Only the active render UV map is supported')
+    return textures.read(node.image)
+
+
+def _material(mat, warnings, textures=None, uv_name=None):
+    width = height = 0
     base, metallic, rough = (0.8,) * 3, 0., .5
     emission, ior, transmission = (0.,) * 3, 1.5, 0.
     if mat:
         base, metallic, rough = mat.diffuse_color[:3], mat.metallic, mat.roughness
         node = _shader(mat, 'OUTPUT_MATERIAL')
         if node:
-            if any(socket.is_linked for socket in node.inputs):
+            if any(socket.is_linked and not (node.type == 'BSDF_PRINCIPLED'
+                                                and socket.name == 'Base Color')
+                   for socket in node.inputs):
                 warnings.add('Linked shader parameters use constant socket defaults')
             def value(key):
                 return node.inputs[key].default_value
             if node.type == 'BSDF_PRINCIPLED':
                 base = value('Base Color')[:3]
+                color = node.inputs['Base Color']
+                if color.is_linked:
+                    try:
+                        offset,width,height = _base_map(color,textures,uv_name,warnings)
+                        base = (offset,0.,0.)
+                    except (RuntimeError,ValueError,TypeError) as exc:
+                        warnings.add(f'{exc}. Using constant Base Color')
                 metallic, rough, ior = value('Metallic'), value('Roughness'), value('IOR')
                 transmission = value('Transmission Weight')
                 emission = np.array(value('Emission Color')[:3]) * value('Emission Strength')
@@ -42,7 +118,7 @@ def _material(mat, warnings):
                     ior, transmission = value('IOR'), 1.
             else:
                 warnings.add(f'{node.type} uses viewport material values')
-    return (*base, metallic, *emission, rough, ior, transmission, 0., 0.)
+    return (*base, metallic, *emission, rough, ior, transmission, width, height)
 
 
 def _world(world, warnings):
@@ -107,7 +183,7 @@ def _get(collection, prop, width, dtype=np.float32):
     return array.reshape(-1, width)
 
 
-def _triangles(mesh, matrix, slots):
+def _triangles(mesh, matrix, slots, uv_layer):
     mesh.calc_loop_triangles()
     t = mesh.loop_triangles
     if not len(t):
@@ -127,7 +203,13 @@ def _triangles(mesh, matrix, slots):
     out[:, 9:18] = normals[loops].reshape(-1, 9)
     mat_ids = _get(t, 'material_index', 1, np.int32).ravel()
     out[:, 18] = np.take(slots, mat_ids, mode='clip')
-    return out
+    uv = None
+    if uv_layer is not None:
+        # Loop (corner) indexing preserves UV seams and reversed winding.
+        uv = _get(uv_layer.uv, 'vector', 2)[loops].reshape(-1,6)
+        if not np.isfinite(uv).all():
+            raise ValueError('Mesh contains invalid UV coordinates')
+    return out, uv
 
 
 def collect(depsgraph, width, height):
@@ -136,7 +218,10 @@ def collect(depsgraph, width, height):
     warnings = set()
     cam = _camera(scene, width, height, warnings)
     materials = [_material(None, warnings)]
-    indices = {None: 0}
+    indices = {}
+    textures = _Textures()
+    uv_chunks = []
+    ntri = 0
     lights, triangles = [], []
     for instance in depsgraph.object_instances:
         obj = instance.object
@@ -146,20 +231,34 @@ def collect(depsgraph, width, height):
         if obj.type == 'LIGHT':
             lights.append(_light(obj.data, transform, warnings))
         elif obj.type in {'MESH', 'CURVE', 'FONT', 'SURFACE', 'META'}:
-            slots = []
-            for entry in obj.material_slots:
-                m = entry.material
-                if m not in indices:
-                    indices[m] = len(materials)
-                    materials.append(_material(m, warnings))
-                slots.append(indices[m])
             temporary = obj.type != 'MESH'
             mesh = obj.to_mesh() if temporary else obj.data
             try:
-                if mesh:
-                    chunk = _triangles(mesh, transform, slots or [0])
-                    if chunk is not None:
-                        triangles.append(chunk)
+                if not mesh:
+                    continue
+                layer = next((uv for uv in mesh.uv_layers if uv.active_render),None)
+                uv_name = layer.name if layer else None
+                slots = []
+                textured = False
+                for entry in obj.material_slots:
+                    m = entry.material
+                    if not m:
+                        slots.append(0)
+                        continue
+                    key = (m,uv_name)
+                    if key not in indices:
+                        indices[key] = len(materials)
+                        materials.append(_material(m,warnings,textures,uv_name))
+                    index = indices[key]
+                    textured |= bool(materials[index][10])
+                    slots.append(index)
+                chunk = _triangles(mesh,transform,slots or [0],layer if textured else None)
+                if chunk is not None:
+                    geometry,uv = chunk
+                    triangles.append(geometry)
+                    if uv is not None:
+                        uv_chunks.append((ntri,uv))
+                    ntri += len(geometry)
             except np.linalg.LinAlgError:
                 warnings.add('Skipped singular object transform')
             finally:
@@ -168,7 +267,12 @@ def collect(depsgraph, width, height):
         elif obj.type in {'VOLUME', 'POINTCLOUD', 'GREASEPENCIL', 'CURVES'}:
             warnings.add(f'Skipped {obj.type}')
     tri = np.concatenate(triangles) if triangles else np.empty((0, 24), np.float32)
-    return dict(cam=cam, tri=tri, mat=np.array(materials, np.float32),
+    coords = None
+    if textures.count:
+        coords = np.zeros((ntri,6),np.float32)
+        for start,uv in uv_chunks:
+            coords[start:start+len(uv)] = uv
+    return dict(cam=cam, tri=tri, uv=coords, tex=textures.packed(), mat=np.array(materials, np.float32),
                 light=np.array(lights, np.float32).reshape(-1, 16),
                 w=width, h=height, samples=settings.samples, bounces=settings.bounces,
                 seed=settings.seed, threads=settings.threads, tile=settings.tile), warnings

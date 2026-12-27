@@ -12,6 +12,9 @@ layout(std430, binding=1) readonly buffer Geometry { Tri triangles[]; };
 layout(std430, binding=2) readonly buffer Surfaces { Material materials[]; };
 layout(std430, binding=3) readonly buffer Lighting { Light lamps[]; };
 layout(std430, binding=4) buffer Frame { vec4 pixels[]; };
+layout(std430, binding=5) readonly buffer UVs { vec2 coordinates[]; };
+layout(std430, binding=6) readonly buffer Images { vec4 texels[]; };
+layout(std430, binding=7) readonly buffer ExtraImages { vec4 extra[]; };
 layout(location=0) uniform ivec4 tile;    // x, y, width, height
 layout(location=1) uniform ivec4 batch;   // first sample, count, bounces, seed
 layout(location=2) uniform ivec4 frame;   // width, spp, lights, nodes
@@ -223,6 +226,35 @@ vec3 direct(vec3 p, vec3 offset, Surface s, bool indirect) {
     return radiance;
 }
 
+// RGB base color in linear space. Individual image rectangles are packed
+// contiguously in the texel buffer, with their bottom row first.
+vec3 readRGB(int index) {
+    int split = texels.length();
+    if (index < split) return texels[index].rgb;
+    return extra[index-split].rgb;
+}
+vec3 albedoAt(Material m, Hit hit) {
+    int base = int(m.base.x);
+    ivec2 size = ivec2(m.optics.zw);
+    int corner = 3*hit.id;
+    vec2 uv = coordinates[corner]*(1.0-hit.u-hit.v)
+            + coordinates[corner+1]*hit.u + coordinates[corner+2]*hit.v;
+    if (any(isnan(uv)) || any(isinf(uv))) return vec3(0);
+    vec2 p = fract(uv)*vec2(size)-0.5;
+    vec2 weight = fract(p);
+    ivec2 lo = min(ivec2(floor(p)), size-1);
+    if (lo.x < 0) lo.x = size.x-1;
+    if (lo.y < 0) lo.y = size.y-1;
+    ivec2 hi = lo+1;
+    if (hi.x == size.x) hi.x = 0;
+    if (hi.y == size.y) hi.y = 0;
+    int row0 = base+lo.y*size.x;
+    int row1 = base+hi.y*size.x;
+    vec3 a = mix(readRGB(row0+lo.x), readRGB(row0+hi.x), weight.x);
+    vec3 b = mix(readRGB(row1+lo.x), readRGB(row1+hi.x), weight.x);
+    return clamp(mix(a,b,weight.y),0.0,1.0);
+}
+
 vec4 integrate(vec2 uv) {
     vec3 o = cam[0].xyz;
     vec3 corner = cam[1].xyz + uv.x*cam[2].xyz + uv.y*cam[3].xyz;
@@ -253,6 +285,7 @@ vec4 integrate(vec2 uv) {
         vec3 p = o+hit.t*d;
         vec3 offset = ng * (3e-6*(1.0+max3(abs(p))));
         Material m = materials[int(t.a.w)];
+        if (m.optics.z>0.0) m.base.rgb = albedoAt(m,hit);
         Surface s = surface(m,-d,n);
         vec3 local = m.emit.rgb;
         if (s.transmission < 1.0) local += direct(p,offset,s,depth<batch.z);

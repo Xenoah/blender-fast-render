@@ -5,7 +5,7 @@ mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x060300
+    0x06030001
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and
@@ -28,22 +28,26 @@ pub unsafe extern "C" fn astra_bvh(
     })
     .unwrap_or(0)
 }
+mod textures;
 mod tiles;
 use integrator::{Light, Material, Scene};
 use tiles::{Plan, Progress};
 
 /// # Safety
 /// All buffers must be aligned and live for the synchronous call. config is
-/// [w,h,spp,bounces,tile,threads,seed,n_tri,n_mat,n_light]. Input arrays must
-/// have the indicated row count. The disjoint writable output has w*h rows.
+/// [w,h,spp,bounces,tile,threads,seed,n_tri,n_mat,n_light,n_texels,exact_shadows]. Input arrays must
+/// have the indicated row count. UV rows are per triangle and optional
+/// if n_texels=0. The disjoint writable output has w*h rows.
 /// Progress runs only on the caller's thread and must not unwind.
 #[no_mangle]
 pub unsafe extern "C" fn astra_render(
-    config: *const [u32; 10],
+    config: *const [u32; 12],
     camera: *const [f32; 24],
     tri: *const [f32; 24],
     mat: *const [f32; 12],
     light: *const [f32; 16],
+    uv: *const [f32; 6],
+    texels: *const [f32; 4],
     output: *mut [f32; 4],
     progress: Option<Progress>,
 ) -> i32 {
@@ -57,7 +61,7 @@ pub unsafe extern "C" fn astra_render(
         return -1;
     }
     std::panic::catch_unwind(|| {
-        let [width, height, samples, bounces, tile, threads, seed, nt, nm, nl] = *config;
+        let [width, height, samples, bounces, tile, threads, seed, nt, nm, nl, np, exact] = *config;
         let (w, h) = (width as usize, height as usize);
         if w == 0
             || h == 0
@@ -70,6 +74,7 @@ pub unsafe extern "C" fn astra_render(
             || nm == 0
             || nm > 16_777_216
             || nl > 1_000_000
+            || np > 16_777_216
         {
             return -2;
         }
@@ -77,12 +82,31 @@ pub unsafe extern "C" fn astra_render(
         if tris.iter().any(|t| !(0.0..nm as f32).contains(&t[18])) {
             return -3;
         }
+        let materials = std::slice::from_raw_parts(mat, nm as usize);
+        let atlas = if np == 0 {
+            if materials.iter().any(|m| m[10] != 0. || m[11] != 0.) {
+                return -5;
+            }
+            None
+        } else {
+            if uv.is_null() || texels.is_null() {
+                return -5;
+            }
+            let atlas = textures::Atlas {
+                uv: std::slice::from_raw_parts(uv, nt as usize),
+                texels: std::slice::from_raw_parts(texels, np as usize),
+                materials,
+            };
+            if !atlas.valid() {
+                return -5;
+            }
+            Some(atlas)
+        };
         let scene = Scene {
             mesh: bvh::Mesh::new(tris),
-            mats: std::slice::from_raw_parts(mat, nm as usize)
-                .iter()
-                .map(Material::new)
-                .collect(),
+            atlas,
+            exact_shadows: exact != 0,
+            mats: materials.iter().map(Material::new).collect(),
             lights: std::slice::from_raw_parts(light, nl as usize)
                 .iter()
                 .map(Light::new)

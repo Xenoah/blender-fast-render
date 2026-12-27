@@ -23,7 +23,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
     let lights = [[
         0., 0., 1., 1., 2., 2., 2., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
     ]; 3];
-    let cfg = [19, 17, 8, 3, tile, threads, 42, 1, 1, 3];
+    let cfg = [19, 17, 8, 3, tile, threads, 42, 1, 1, 3, 0, 0];
     let mut out = vec![[0.; 4]; 19 * 17];
     let result = unsafe {
         astra_render(
@@ -32,6 +32,8 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
             tri.as_ptr(),
             m.as_ptr(),
             lights.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
             out.as_mut_ptr(),
             None,
         )
@@ -44,7 +46,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
 fn abi_layout() {
     assert_eq!(std::mem::size_of::<V>(), 12);
     assert_eq!(std::mem::size_of::<bvh::Node>(), 32);
-    assert_eq!(astra_version(), 0x060300);
+    assert_eq!(astra_version(), 0x06030001);
 }
 #[test]
 fn parallel_slab_clipping_and_nearest() {
@@ -113,19 +115,21 @@ fn deterministic_tiles_and_partial_edges() {
 fn ffi_rejects_invalid_metadata_and_cancel() {
     let m = [[0.; 12]];
     let l = [[0.; 16]];
-    let bad = [19, 17, 8, 3, 0, 4, 42, 1, 1, 1];
-    let good = [19, 17, 8, 3, 8, 4, 42, 1, 1, 1];
+    let bad = [19, 17, 8, 3, 0, 4, 42, 1, 1, 1, 0, 0];
+    let good = [19, 17, 8, 3, 8, 4, 42, 1, 1, 1, 0, 0];
     let mut out = vec![[0.; 4]; 19 * 17];
     extern "C" fn cancel(_: f32) -> i32 {
         1
     }
-    let mut run = |cfg: &[u32; 10], tri: &[f32; 24]| unsafe {
+    let mut run = |cfg: &[u32; 12], tri: &[f32; 24]| unsafe {
         astra_render(
             cfg,
             &camera(),
             tri,
             m.as_ptr(),
             l.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
             out.as_mut_ptr(),
             Some(cancel),
         )
@@ -146,6 +150,8 @@ fn empty_and_transparent() {
         lights: vec![],
         cam: &cam,
         bounces: 3,
+        atlas: None,
+        exact_shadows: false,
     };
     assert_eq!(
         scene.sample(0, 0, sampling::Stream::new(1, 1, 1)),

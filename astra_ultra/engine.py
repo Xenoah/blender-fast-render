@@ -48,6 +48,8 @@ class AstraOptions(bpy.types.PropertyGroup):
     threads: IntProperty(name="Threads", default=0, min=0, max=256,
                          description="0 detects available parallelism")
     tile: IntProperty(name="Tile Size", default=16, min=4, max=128)
+    exact_shadows: BoolProperty(name="Sample all lights", default=False,
+        description="Trace a shadow ray for every light on CPU. Reduces noise in multi-light scenes")
     fallback: BoolProperty(name="Allow CPU fallback", default=False,
                            description="If the selected backend fails, report it and render on CPU")
 
@@ -94,6 +96,7 @@ class ASTRA_PT_render(bpy.types.Panel):
         if a.device == 'CPU' or a.fallback:
             ui.prop(a, 'threads')
             ui.prop(a, 'tile')
+            ui.prop(a, 'exact_shadows')
         ui.prop(context.scene.render, 'film_transparent')
 
 
@@ -114,6 +117,7 @@ class AstraEngine(bpy.types.RenderEngine):
             h = max(1, render.resolution_y * render.resolution_percentage // 100)
             self.update_stats("Astra", "Collecting evaluated scene")
             data, warnings = export.collect(depsgraph, w, h)
+            data['exact_shadows'] = a.exact_shadows
             for warning in sorted(warnings):
                 self.report({'WARNING'}, "Astra: " + warning)
             converted = time.perf_counter()
@@ -182,9 +186,15 @@ def register():
         name = panel.__name__
         if not isinstance(engines, set) or ID in engines:
             continue
-        if (('BLENDER_RENDER' in engines and name.startswith(('DATA_PT_', 'OUTPUT_PT_', 'RENDER_PT_color_management', 'SCENE_PT_', 'WORLD_PT_', 'MATERIAL_PT_')))
+        if name in {'DATA_PT_light', 'DATA_PT_preview', 'DATA_PT_camera_dof',
+                    'DATA_PT_camera_dof_aperture', 'RENDER_PT_stereoscopy', 'RENDER_PT_output_views'}:
+            continue
+        supported = name.startswith(('DATA_PT_', 'OUTPUT_PT_', 'RENDER_PT_color_management',
+                                     'SCENE_PT_', 'WORLD_PT_', 'MATERIAL_PT_'))
+        output = getattr(panel, 'bl_context', '') == 'output'
+        if (('BLENDER_RENDER' in engines and (supported or output))
                 or name in {'EEVEE_MATERIAL_PT_context_material', 'EEVEE_MATERIAL_PT_surface',
-                            'EEVEE_WORLD_PT_surface', 'EEVEE_LIGHT_PT_light', 'DATA_PT_light'}):
+                            'EEVEE_WORLD_PT_surface', 'DATA_PT_EEVEE_light'}):
             engines.add(ID)
             _compat.append(engines)
 
