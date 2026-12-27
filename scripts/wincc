@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Rust x86_64-pc-windows-gnu cdylib linker adapter for Zig 0.14.1."""
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+
+def notices(zig, dest):
+    """Collect actual toolchain notices, including per-file CRT exceptions."""
+    dest.mkdir(parents=True, exist_ok=True)
+    rust = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    rust = rust / "share/doc/rust"
+    shutil.copyfile(rust / "COPYRIGHT-library.html", dest / "Rust-COPYRIGHT-library.html")
+    for name in ("MIT", "Apache-2.0", "Unicode-3.0", "LLVM-exception", "NCSA", "BSD-2-Clause"):
+        shutil.copyfile(rust / "licenses" / (name + ".txt"), dest / ("Rust-" + name + ".txt"))
+    base = zig.parent
+    crt = base / "lib/libc/mingw"
+    for source, fname in ((base / "LICENSE", "Zig.txt"),
+                          (base / "lib/libunwind/LICENSE.TXT", "LLVM-libunwind.txt"),
+                          (base / "lib/libc/musl/COPYRIGHT", "musl.txt"),
+                          (crt / "COPYING", "MinGW-w64.txt")):
+        shutil.copyfile(source, dest / fname)
+    # MinGW-w64 COPYING has exceptions for components like winpthreads and gdtoa.
+    seen = set()
+    with (dest / "MinGW-w64-additional.txt").open("w", encoding="utf-8") as out:
+        for path in sorted(crt.rglob("*")):
+            if path.suffix.lower() not in (".c", ".h", ".s", ".cpp"):
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for block in re.findall(r"/\*.*?\*/", text, re.S):
+                if "copyright" not in block.lower() or block in seen:
+                    continue
+                print(path.relative_to(crt), block, "", sep="\n", file=out)
+                seen.add(block)
+
+
+def verify(dll):
+    dump = subprocess.check_output(["objdump", "-p", dll], env=dict(os.environ, LC_ALL="C"),
+                                   text=True, errors="replace")
+    expected = {"astra_bvh", "astra_render", "astra_version"}
+    exports = set(re.findall(r"\b(astra_\w+)\s*$", dump, re.M))
+    imports = set(re.findall(r"DLL Name:\s+(\S+)", dump.lower(), re.I))
+    system = {"bcryptprimitives.dll", "kernel32.dll", "ntdll.dll", "userenv.dll",
+              "advapi32.dll", "user32.dll", "dbghelp.dll", "ws2_32.dll",
+              "api-ms-win-core-synch-l1-2-0.dll"}
+    unknown = {name for name in imports - system
+               if not re.fullmatch(r"api-ms-win-crt-[a-z]+-l1-1-0\.dll", name)}
+    print("Exports", *sorted(exports))
+    print("Imports", *sorted(imports))
+    if not ("file format pei-x86-64" in dump and re.search(r"^\s+DLL$", dump, re.M)
+            and all(x in dump for x in ("DYNAMIC_BASE", "HIGH_ENTROPY_VA", "NX_COMPAT"))):
+        raise SystemExit("Expected ASLR/NX-enabled Windows x86-64 DLL")
+    if exports != expected or not imports or unknown:
+        raise SystemExit(f"Review export or import mismatch: {exports ^ expected}, {unknown}")
+
+
+def link(zig, argv):
+    # Zig links its own MinGW CRT. Keep Rust's export definition and OS imports.
+    # LLD enables dynamic base, high entropy VA and NX by default (verified above).
+    omit = {
+        "-nodefaultlibs", "-fno-use-linker-plugin", "-Wl,--gc-sections", "-Wl,-O1",
+        "-Wl,--strip-all", "-Wl,-Bstatic", "-Wl,-Bdynamic", "-lgcc", "-lgcc_eh",
+        "-lgcc_s", "-l:libpthread.a", "-lmsvcrt", "-lmingwex", "-lmingw32",
+        "-lmingwthrd", "-Wl,--disable-auto-image-base", "-Wl,--dynamicbase",
+        "-Wl,--high-entropy-va", "-Wl,--nxcompat",
+    }
+    args = [str(zig), "cc", "-target", "x86_64-windows-gnu", "-lunwind", "-s"]
+    for arg in argv:
+        if arg.startswith("-Wl,") and arg.endswith(".def"):
+            args.append(arg[4:])
+        elif arg == "-lsynchronization":
+            args.append("-lapi-ms-win-core-synch-l1-2-0")
+        elif arg not in omit and not arg.startswith("-Wl,--out-implib="):
+            args.append(arg)
+    os.execv(zig, args)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--verify"]:
+        verify(sys.argv[2])
+    else:
+        executable = shutil.which(os.environ.get("ZIG", "zig"))
+        if not executable:
+            raise SystemExit("Set ZIG to the Zig 0.14.1 executable")
+        compiler = Path(executable).resolve()
+        if sys.argv[1:2] == ["--notices"]:
+            notices(compiler, Path(sys.argv[2]))
+        else:
+            link(compiler, sys.argv[1:])
