@@ -395,9 +395,9 @@ def run(args):
         records.append(row)
         print('ASTRA_BENCH',json.dumps(row),flush=True)
 
-    if args.mode in ('benchmark', 'all'):
-        engines = ('CPU','CYCLES')
-        stems = {'CPU':'astra', 'CYCLES':'cycles'}
+    if args.mode in ('benchmark', 'all', 'repeat'):
+        engines = ('CPU','CYCLES','GL') if args.mode == 'repeat' else ('CPU','CYCLES')
+        stems = {'CPU':'astra', 'CYCLES':'cycles', 'GL':'gl'}
         for name in engines:
             render(name,args.samples,stems[name]+'_cold','cold')
         for rep in range(args.repeats):
@@ -434,7 +434,7 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mode', default='all',
-                        choices=['all','benchmark','demo','preview','cycles','reference','astra','gl'])
+                        choices=['all','benchmark','repeat','demo','preview','cycles','reference','astra','gl'])
     parser.add_argument('--out', type=Path, default=Path('results'))
     parser.add_argument('--quality',action='store_true',
                         help='Also measure Astra at 2, 4, 8 and 16 spp in benchmark/all modes')

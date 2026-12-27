@@ -21,16 +21,17 @@ _ABI = 0x00010000
 
 def _runtime():
     """Require a local, explicit feature installation. Never search PATH or cwd."""
-    names = {"win32": ("astra_ngx.dll", "nvngx_dlss.dll"),
-             "linux": ("astra_ngx.so", "libnvidia-ngx-dlss.so*")}
+    names = {"win32": ("astra_ngx.dll", r"nvngx_dlss\.dll"),
+             "linux": ("astra_ngx.so", r"libnvidia-ngx-dlss\.so(?:\.[0-9]+)*")}
     if sys.platform not in names or C.sizeof(C.c_void_p) != 8:
         raise RuntimeError("NGX requires a supported 64-bit platform")
     file, pattern = names[sys.platform]
     adapter, feature = _BIN / file, _BIN / "ngx"
     if not adapter.is_file() or adapter.resolve() != adapter:
         raise RuntimeError(f"DLSS unavailable: optional bin/{file} missing or symlinked")
-    if feature.resolve() != feature or not any(
-            f.is_file() and f.resolve() == f for f in feature.glob(pattern)):
+    if not feature.is_dir() or feature.resolve() != feature or not any(
+            re.fullmatch(pattern, f.name) and f.is_file() and f.resolve() == f
+            for f in feature.iterdir()):
         raise RuntimeError("DLSS unavailable: official SR runtime missing in bin/ngx")
     return adapter, feature
 
