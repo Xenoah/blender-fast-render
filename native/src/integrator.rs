@@ -257,25 +257,53 @@ impl Scene<'_> {
             let offset = geom * (3e-6 * (1. + p.abs().max()));
             let mut local = m.emit;
             if m.trans < 1. {
+                // For several lights use a single, weighted reservoir of
+                // unoccluded contributions. A chosen candidate with probability
+                // w / total gets total / w, so visibility is unbiased in expectation.
+                // Independent stream keeps the BSDF dimensions stable.
+                let mut reservoir = stream.shadow_stream();
+                let mut total = 0.;
+                let mut chosen = (V::ZERO, 0., V::ZERO);
                 for light in &self.lights {
                     let (wi, dist, pdf, radiance) = light.sample(p, &mut stream);
                     if wi.dot(geom) <= 0. || wi.dot(n) <= 0. || radiance.max() <= 0. {
                         continue;
                     }
-                    if self
-                        .mesh
-                        .trace::<true>(&Ray::new(p + offset, wi), 0., dist)
-                        .is_some()
-                    {
-                        continue;
-                    }
-                    let (bsdf, p) = surf.eval(wi);
-                    let w = if pdf > 0. && depth < self.bounces {
-                        power(pdf, p)
+                    let (bsdf, p_bsdf) = surf.eval(wi);
+                    let mis = if pdf > 0. && depth < self.bounces {
+                        power(pdf, p_bsdf)
                     } else {
                         1.
                     };
-                    local = local + bsdf * radiance * w;
+                    let contribution = bsdf * radiance * mis;
+                    if self.lights.len() <= 2
+                        || (depth == 0 && std::ptr::eq(light, &self.lights[0]))
+                    {
+                        if self
+                            .mesh
+                            .trace::<true>(&Ray::new(p + offset, wi), 0., dist)
+                            .is_none()
+                        {
+                            local = local + contribution;
+                        }
+                    } else {
+                        let weight = contribution.lum();
+                        if weight <= 0. {
+                            continue;
+                        }
+                        total += weight;
+                        if reservoir.scalar() * total < weight || chosen.1 == 0. {
+                            chosen = (wi, dist, contribution * (1. / weight));
+                        }
+                    }
+                }
+                if total > 0.
+                    && self
+                        .mesh
+                        .trace::<true>(&Ray::new(p + offset, chosen.0), 0., chosen.1)
+                        .is_none()
+                {
+                    local = local + chosen.2 * total;
                 }
             }
             sum = sum + throughput * local;

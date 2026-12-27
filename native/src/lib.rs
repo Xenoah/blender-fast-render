@@ -116,3 +116,6 @@ pub unsafe extern "C" fn astra_render(
     })
     .unwrap_or(-4)
 }
+
+#[cfg(test)]
+mod tests;

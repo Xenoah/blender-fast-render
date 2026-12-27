@@ -41,6 +41,13 @@ impl Stream {
             y,
         }
     }
+    pub fn shadow_stream(&self) -> Self {
+        Self {
+            key: hash(self.key ^ 0xcf6dba47),
+            x: self.x,
+            y: self.y,
+        }
+    }
     pub fn scalar(&mut self) -> f32 {
         self.key = self.key.wrapping_add(0x9e3779b9);
         ((hash(self.key ^ self.x.wrapping_mul(0x6ef692d1)) >> 8) as f32 + 0.5) * (1. / 16777216.)
