@@ -1,0 +1,7 @@
+/native/target/
+/astra_ultra/bin/
+__pycache__/
+*.pyc
+/dist/
+/results/
+*.blend1
