@@ -257,7 +257,7 @@ def _draw(gl, data, progress, cancel):
     w, h = data["w"], data["h"]
     spp = data["samples"]
     depth = data["bounces"]
-    if min(w, h, spp) < 1 or depth < 0:
+    if min(w, h, spp) < 1 or w*h > 268435456 or spp > 65536 or not 0 <= depth <= 32:
         raise ValueError("Invalid render dimensions or samples")
     cam = np.ascontiguousarray(data["cam"], dtype=np.float32)
     if cam.size != 24 or not np.isfinite(cam).all():
@@ -286,7 +286,9 @@ def _draw(gl, data, progress, cancel):
     for index, arr in enumerate((nodes, packed, mat, lights, scratch)):
         check(arr.nbytes)
         gl.bind(ssbo, ids[index])
-        gl.upload(ssbo, max(16, arr.nbytes), arr.ctypes.data if arr.size and index != 4 else None,
+        # Leave room for one complete record even if this array is empty.
+        size = arr.nbytes or arr.shape[1] * arr.itemsize
+        gl.upload(ssbo, size, arr.ctypes.data if arr.size and index != 4 else None,
                   0x88E4 if index != 4 else 0x88E9)
         gl.base(ssbo, index, ids[index])
         gl.check("upload")
@@ -317,6 +319,8 @@ def _draw(gl, data, progress, cancel):
             out[y:y+th,x:x+tw] = scratch[:th*tw].reshape(th,tw,4)
     if not np.isfinite(out).all():
         raise RuntimeError("OpenGL produced non-finite radiance")
+    if not cam.flat[15] and np.any(np.abs(out[:,:,3] - 1.0) > 1.e-5):
+        raise RuntimeError("Incomplete OpenGL sample accumulation. Try CPU.")
     return out
 
 
