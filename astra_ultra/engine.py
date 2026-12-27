@@ -1,0 +1,194 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Blender registration, device diagnostics and final-frame hand-off."""
+import textwrap
+import time
+import traceback
+
+import bpy
+from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty
+
+from . import cpu, export, gl, nvidia
+
+ID = 'ASTRA_ULTRA'
+_status = {}
+_compat = []
+
+
+def check(device, refresh=False):
+    if refresh:
+        nvidia.diagnostics.cache_clear()
+        _status.pop(device, None)
+    if device not in _status:
+        try:
+            cpu.library()
+            if device == 'GL':
+                result = gl.probe()
+            elif device == 'RTX':
+                _, rt = nvidia.probe()
+                _, dl = nvidia.dlss_probe()
+                result = (False, rt + ' | ' + dl.split(' | ')[0])
+            else:
+                result = (True, 'Rust CPU / x86-64')
+        except Exception as exc:
+            result = (False, str(exc))
+        _status[device] = result
+    return _status[device]
+
+
+class AstraOptions(bpy.types.PropertyGroup):
+    device: EnumProperty(
+        name="Device", default='CPU', items=[
+            ('CPU', "CPU", "Rust / BVH path tracer"),
+            ('GL', "OpenGL", "OpenGL 4.3 compute shaders via EGL or WGL"),
+            ('RTX', "RTX / DLSS", "Diagnostics only in this build. No OptiX or DLSS integration"),
+        ])
+    samples: IntProperty(name="Samples", default=16, min=1, max=65536, soft_max=256)
+    bounces: IntProperty(name="Max Bounces", default=3, min=0, max=32, soft_max=12)
+    seed: IntProperty(name="Seed", default=42, min=0)
+    threads: IntProperty(name="Threads", default=0, min=0, max=256,
+                         description="0 detects available parallelism")
+    tile: IntProperty(name="Tile Size", default=16, min=4, max=128)
+    fallback: BoolProperty(name="Allow CPU fallback", default=False,
+                           description="If the selected backend fails, report it and render on CPU")
+
+
+class ASTRA_OT_probe(bpy.types.Operator):
+    bl_idname = "astra.probe"
+    bl_label = "Check device"
+
+    def execute(self, context):
+        ready, message = check(context.scene.astra.device, True)
+        self.report({'INFO' if ready else 'WARNING'}, message)
+        return {'FINISHED'}
+
+
+class ASTRA_PT_render(bpy.types.Panel):
+    bl_label = "Astra6.3 Ultra"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'render'
+
+    @classmethod
+    def poll(cls, context):
+        return context.engine == ID
+
+    def draw(self, context):
+        ui = self.layout
+        a = context.scene.astra
+        ui.prop(a, "device", expand=True)
+        if a.device == 'GL' and a.device not in _status:
+            ui.label(text="OpenGL 4.3 compute required")
+        else:
+            ready, message = check(a.device)
+            box = ui.box()
+            box.alert = not ready
+            for part in message.split(' | '):
+                for line in textwrap.wrap(part, width=max(18, int(context.region.width / 8) - 7)):
+                    box.label(text=line)
+        ui.operator('astra.probe', icon='FILE_REFRESH')
+        if a.device != 'CPU':
+            ui.prop(a, "fallback")
+        ui.use_property_split = True
+        for key in ('samples', 'bounces', 'seed'):
+            ui.prop(a, key)
+        if a.device == 'CPU' or a.fallback:
+            ui.prop(a, 'threads')
+            ui.prop(a, 'tile')
+        ui.prop(context.scene.render, 'film_transparent')
+
+
+class AstraEngine(bpy.types.RenderEngine):
+    bl_idname = ID
+    bl_label = 'Astra6.3 Ultra'
+    bl_use_preview = False
+    bl_use_shading_nodes_custom = False
+
+    def render(self, depsgraph):
+        start = time.perf_counter()
+        try:
+            scene = depsgraph.scene_eval
+            a, render = scene.astra, scene.render
+            if render.use_border or render.use_multiview:
+                raise ValueError("Disable Render Region and Multi-View for Astra")
+            w = max(1, render.resolution_x * render.resolution_percentage // 100)
+            h = max(1, render.resolution_y * render.resolution_percentage // 100)
+            self.update_stats("Astra", "Collecting evaluated scene")
+            data, warnings = export.collect(depsgraph, w, h)
+            for warning in sorted(warnings):
+                self.report({'WARNING'}, "Astra: " + warning)
+            converted = time.perf_counter()
+            device = a.device
+
+            def progress(fraction):
+                self.update_progress(fraction)
+                self.update_stats("Astra " + device, f"{a.samples} spp   {fraction:.0%}")
+                return self.test_break()
+
+            if progress(0.0):
+                return
+            try:
+                ready, message = check(device)
+                if not ready:
+                    raise RuntimeError(message)
+                if device == 'GL':
+                    print("Astra GL device:", message, flush=True)
+                    if 'software' in message.lower() or 'llvmpipe' in message.lower():
+                        self.report({'WARNING'}, 'OpenGL uses software rendering: ' + message)
+                    rgba = gl.render(data, progress)
+                else:
+                    rgba = cpu.render(data, progress)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if not a.fallback or device == 'CPU':
+                    raise
+                self.report({'WARNING'}, f"Astra {device} unavailable: {exc}. Falling back to CPU")
+                device = 'CPU'
+                rgba = cpu.render(data, progress)
+            if self.test_break():
+                return
+            traced = time.perf_counter()
+            result = self.begin_result(0, 0, w, h)
+            try:
+                result.layers[0].passes['Combined'].rect = rgba.reshape(-1, 4)
+            except Exception:
+                self.end_result(result, cancel=True)
+                raise
+            self.end_result(result)
+            end = time.perf_counter()
+            print(f"Astra6.3 Ultra {device} | {w}x{h} {a.samples} spp | "
+                  f"{len(data['tri'])} tris | export {converted-start:.4f}s | "
+                  f"backend {traced-converted:.4f}s | write {end-traced:.4f}s", flush=True)
+        except InterruptedError:
+            self.update_stats("Astra", "Cancelled")
+        except Exception as exc:
+            traceback.print_exc()
+            self.report({'ERROR'}, "Astra: " + str(exc))
+
+
+_CLASSES = (AstraOptions, AstraEngine, ASTRA_OT_probe, ASTRA_PT_render)
+
+
+def register():
+    for cls in _CLASSES:
+        bpy.utils.register_class(cls)
+    bpy.types.Scene.astra = PointerProperty(type=AstraOptions)
+    for panel in bpy.types.Panel.__subclasses__():
+        engines = getattr(panel, 'COMPAT_ENGINES', None)
+        name = panel.__name__
+        if not isinstance(engines, set) or ID in engines:
+            continue
+        if (('BLENDER_RENDER' in engines and name.startswith(('DATA_PT_', 'OUTPUT_PT_', 'RENDER_PT_color_management', 'SCENE_PT_', 'WORLD_PT_', 'MATERIAL_PT_')))
+                or name in {'EEVEE_MATERIAL_PT_context_material', 'EEVEE_MATERIAL_PT_surface',
+                            'EEVEE_WORLD_PT_surface', 'EEVEE_LIGHT_PT_light', 'DATA_PT_light'}):
+            engines.add(ID)
+            _compat.append(engines)
+
+
+def unregister():
+    for engines in _compat:
+        engines.discard(ID)
+    _compat.clear()
+    del bpy.types.Scene.astra
+    for cls in reversed(_CLASSES):
+        bpy.utils.unregister_class(cls)
