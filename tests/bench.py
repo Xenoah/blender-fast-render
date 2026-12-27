@@ -427,6 +427,10 @@ def run(args):
         'adaptive':False, 'transform':scene.view_settings.view_transform,
         'look':scene.view_settings.look, 'records':records
     }
+    if args.mode=='astra':
+        report['cpu_sampling']=getattr(scene.astra,'sampling','FIXED')
+        report['adaptive']=report['cpu_sampling']!='FIXED'
+        report['denoise']=report['cpu_sampling']=='GUIDED'
     name = 'timings' if args.mode in ('all','benchmark') else args.mode
     (out/f'{name}.json').write_text(json.dumps(report,indent=2)+'\n',encoding='utf8')
 

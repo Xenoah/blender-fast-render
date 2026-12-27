@@ -41,7 +41,7 @@ def notices(zig, dest):
 def verify(dll):
     dump = subprocess.check_output(["objdump", "-p", dll], env=dict(os.environ, LC_ALL="C"),
                                    text=True, errors="replace")
-    expected = {"astra_bvh", "astra_render", "astra_version", "astra_vk_probe", "astra_vk_render"}
+    expected = {"astra_bvh", "astra_clear_cache", "astra_render", "astra_version", "astra_vk_probe", "astra_vk_render"}
     exports = set(re.findall(r"\b(astra_\w+)\s*$", dump, re.M))
     imports = set(re.findall(r"DLL Name:\s+(\S+)", dump.lower(), re.I))
     system = {"bcryptprimitives.dll", "kernel32.dll", "ntdll.dll", "userenv.dll",

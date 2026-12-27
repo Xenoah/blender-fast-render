@@ -183,29 +183,80 @@ def _get(collection, prop, width, dtype=np.float32):
     return array.reshape(-1, width)
 
 
-def _triangles(mesh, matrix, slots, uv_layer, topology=None):
-    mesh.calc_loop_triangles()
-    t = mesh.loop_triangles
-    if not len(t):
+def _attribute(mesh, key, domain, kind):
+    attr = mesh.attributes.get(key)
+    if attr and attr.domain == domain and attr.data_type == kind:
+        return attr.data
+    return None
+
+
+class _MeshCache:
+    """Local mesh attributes from one evaluation, at most 16 MiB of array data."""
+    def __init__(self):
+        self.meshes = {}
+        self.remaining = 16 * 1024 * 1024
+
+    def read(self, mesh, temporary):
+        # Never retain an instance iterator element or cache a to_mesh() result.
+        # Evaluated mesh identity separates different modifiers of the same source.
+        key = None if temporary else mesh.as_pointer()
+        if key in self.meshes:
+            return self.meshes[key]
+        mesh.calc_loop_triangles()
+        t = mesh.loop_triangles
+        if not len(t):
+            return None
+        # Blender's bulk attribute access is contiguous. Derive the vertex and
+        # material IDs from actual tessellated corners, also for quads and n-gons.
+        positions = _attribute(mesh, 'position', 'POINT', 'FLOAT_VECTOR')
+        verts = (_get(positions, 'vector', 3) if positions is not None
+                 else _get(mesh.vertices, 'co', 3))
+        loops = _get(t, 'loops', 3, np.int32)
+        corners = _attribute(mesh, '.corner_vert', 'CORNER', 'INT')
+        if corners is not None:
+            vertices = _get(corners, 'value', 1, np.int32).ravel()
+            ids = vertices[loops]
+        else:
+            ids = _get(t, 'vertices', 3, np.int32)
+        faces = _attribute(mesh, 'material_index', 'FACE', 'INT')
+        if faces is not None and hasattr(mesh, 'loop_triangle_polygons'):
+            by_face = _get(faces, 'value', 1, np.int32).ravel()
+            polygons = _get(mesh.loop_triangle_polygons, 'value', 1, np.int32).ravel()
+            mat_ids = by_face[polygons]
+        elif mesh.attributes.get('material_index') is None:
+            mat_ids = np.zeros(len(t), np.int32)
+        else:
+            mat_ids = _get(t, 'material_index', 1, np.int32).ravel()
+        arrays = verts, ids, loops, _get(mesh.corner_normals, 'vector', 3), mat_ids
+        size = sum(a.nbytes for a in arrays)
+        if key is not None and len(self.meshes) < 1024 and size <= self.remaining:
+            self.meshes[key] = arrays
+            self.remaining -= size
+        return arrays
+
+
+def _triangles(mesh, matrix, slots, uv_layer, topology=None, cache=None, temporary=False, dest=None):
+    local = (cache or _MeshCache()).read(mesh, temporary)
+    if local is None:
         return None
+    positions, ids, loops, local_normals, mat_ids = local
     world = np.asarray(matrix, dtype=np.float32)
     transform = world[:3, :3]
     normal_matrix = np.linalg.inv(transform)
-    verts = _get(mesh.vertices, 'co', 3) @ transform.T + world[:3, 3]
-    ids = _get(t, 'vertices', 3, np.int32)
-    loops = _get(t, 'loops', 3, np.int32)
-    normals = _get(mesh.corner_normals, 'vector', 3) @ normal_matrix
+    verts = positions @ transform.T + world[:3, 3]
+    normals = local_normals @ normal_matrix
     normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1.e-20)
     if np.linalg.det(transform) < 0:
         ids, loops = ids[:, ::-1], loops[:, ::-1]
-    out = np.zeros((len(t), 24), np.float32)
-    out[:, :9] = verts[ids].reshape(-1, 9)
-    out[:, 9:18] = normals[loops].reshape(-1, 9)
-    mat_ids = _get(t, 'material_index', 1, np.int32).ravel()
-    out[:, 18] = np.take(slots, mat_ids, mode='clip')
+    out = (dest[:len(ids)] if dest is not None and len(dest) >= len(ids)
+           else np.empty((len(ids), 24), np.float32))
+    out[:, 19:] = 0
+    out[:, :9] = np.take(verts, ids, axis=0, mode='clip').reshape(-1, 9)
+    out[:, 9:18] = np.take(normals, loops, axis=0, mode='clip').reshape(-1, 9)
+    out[:, 18] = slots[0] if len(slots) == 1 else np.take(slots, mat_ids, mode='clip')
     if topology is not None:
         # Hash connectivity in actual trace order, including mirrored winding.
-        topology.update(np.asarray((len(verts),len(t)),dtype=np.int64))
+        topology.update(np.asarray((len(verts),len(ids)),dtype=np.int64))
         topology.update(np.ascontiguousarray(ids))
         topology.update(np.ascontiguousarray(loops))
         topology.update(np.ascontiguousarray(mat_ids))
@@ -225,6 +276,21 @@ def _source_id(obj):
     return (original.name_full,getattr(original,'session_uid',None))
 
 
+def _reserve(depsgraph):
+    # A cheap size pass avoids building a second frame-sized array to concatenate.
+    # Curves and other temporary meshes must be converted only once.
+    count = 0
+    for instance in depsgraph.object_instances:
+        obj = instance.object
+        if not instance.show_self or (obj.hide_render and not instance.is_instance):
+            continue
+        if obj.type == 'MESH' and obj.data:
+            count += len(obj.data.loop_triangles)
+        elif obj.type in {'CURVE', 'FONT', 'SURFACE', 'META'}:
+            return None
+    return np.empty((count, 24), np.float32)
+
+
 def collect(depsgraph, width, height):
     scene = depsgraph.scene_eval
     settings = scene.astra
@@ -237,7 +303,9 @@ def collect(depsgraph, width, height):
     materials = [_material(None, warnings)]
     indices = {}
     textures = _Textures()
+    cache = _MeshCache()
     uv_chunks = []
+    tri = _reserve(depsgraph)
     ntri = 0
     lights, triangles = [], []
     for instance in depsgraph.object_instances:
@@ -274,10 +342,16 @@ def collect(depsgraph, width, height):
                                 _source_id(instance.parent),tuple(instance.persistent_id),
                                 bool(instance.is_instance),int(instance.random_id))
                     topology.update(repr(identity).encode('utf8','surrogatepass'))
-                chunk = _triangles(mesh,transform,slots or [0],layer if textured else None,topology)
+                chunk = _triangles(mesh,transform,slots or [0],layer if textured else None,
+                                   topology,cache,temporary,tri[ntri:] if tri is not None else None)
                 if chunk is not None:
                     geometry,uv = chunk
-                    triangles.append(geometry)
+                    if tri is not None and ntri + len(geometry) > len(tri):
+                        # Handle different counts across iterator passes safely.
+                        triangles.append(tri[:ntri])
+                        tri = None
+                    if tri is None:
+                        triangles.append(geometry)
                     if uv is not None:
                         uv_chunks.append((ntri,uv))
                     ntri += len(geometry)
@@ -288,7 +362,12 @@ def collect(depsgraph, width, height):
                     obj.to_mesh_clear()
         elif obj.type in {'VOLUME', 'POINTCLOUD', 'GREASEPENCIL', 'CURVES'}:
             warnings.add(f'Skipped {obj.type}')
-    tri = np.concatenate(triangles) if triangles else np.empty((0, 24), np.float32)
+    if tri is not None:
+        tri = tri[:ntri]
+    elif len(triangles) == 1:
+        tri = triangles[0]
+    else:
+        tri = np.concatenate(triangles) if triangles else np.empty((0, 24), np.float32)
     coords = None
     if textures.count:
         coords = np.zeros((ntri,6),np.float32)

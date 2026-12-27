@@ -17,7 +17,7 @@ print("Installed at", astra_ultra.__file__)
 assert Path(astra_ultra.__file__).resolve().parent.parent in [
     Path(s).resolve() for s in bpy.utils.script_paths(subdir='addons')]
 assert bpy.context.scene.astra.device == 'CPU'
-assert cpu.library().astra_version() == 0x06030101
+assert cpu.library().astra_version() == 0x06030201
 assert 'FINISHED' in op.addon_disable(module=module)
 assert not hasattr(bpy.types.Scene, 'astra')
 assert 'FINISHED' in op.addon_enable(module=module)

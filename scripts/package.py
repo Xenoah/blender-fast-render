@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parent.parent
 src = root / "astra_ultra"
 dist = root / "dist"
 dist.mkdir(exist_ok=True)
-out = dist / "Astra6.3-Ultra-6.3.1-Blender-x64.zip"
+out = dist / "Astra6.3-Ultra-6.3.2-Blender-x64.zip"
 files = [src / name for name in (
     "__init__.py", "engine.py", "export.py", "cpu.py", "gl.py", "pathtrace.comp",
     "nvidia.py", "vulkan.py", "temporal.py", "dlss.py", "bin/libastra.so", "bin/astra.dll",

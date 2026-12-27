@@ -18,7 +18,7 @@ def library():
         raise RuntimeError("Astra requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x06030101:
+    if dll.astra_version() != 0x06030201:
         raise RuntimeError("Mismatched Astra library. Reinstall the complete Blender add-on")
     return dll
 
@@ -49,6 +49,13 @@ def gl_bvh(tri):
 _CALLBACK = C.CFUNCTYPE(C.c_int, C.c_float)
 
 
+def clear_cache():
+    if library.cache_info().currsize:
+        fn = library().astra_clear_cache
+        fn.argtypes, fn.restype = [], None
+        fn()
+
+
 def render(data, progress):
     lib = library()
     w, h = data['w'], data['h']
@@ -61,15 +68,19 @@ def render(data, progress):
         uv, tex = _rows(uv, 6), _rows(tex, 4)
         if len(uv) != len(tri):
             raise ValueError('Astra needs one UV row per triangle')
+    mode = {'FIXED': 0, 'ADAPTIVE': 1, 'GUIDED': 2}[data.get('sampling', 'FIXED')]
+    minimum = int(data.get('min_samples', 4))
+    threshold = int(round(float(data.get('noise', .24)) * 1000000))
     fields = [w, h, data['samples'], data['bounces'], data['tile'], data['threads'],
               data['seed'], len(tri), len(mat), len(light), len(tex),
-              int(data.get('exact_shadows', False))]
+              int(data.get('exact_shadows', False)), mode, minimum, threshold, int(data.get('reuse_bvh', False))]
     if any(not 0 <= int(v) <= 0xffffffff for v in fields) or not 0 < w*h <= 268435456:
         raise ValueError("Invalid scene dimensions or render settings")
     config = np.asarray(fields, dtype=np.uint32)
     output = np.empty((h, w, 4), dtype=np.float32)
     fn = lib.astra_render
-    fn.argtypes = [C.c_void_p] * 8 + [_CALLBACK]
+    stats = np.zeros(3, np.uint64)
+    fn.argtypes = [C.c_void_p] * 8 + [_CALLBACK, C.c_void_p]
     fn.restype = C.c_int
     errors = []
 
@@ -81,7 +92,7 @@ def render(data, progress):
             errors.append(exc)
             return 1
 
-    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, uv, tex, output)), check)
+    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, uv, tex, output)), check, stats.ctypes.data)
     if errors:
         raise errors[0]
     if status == 1:
@@ -90,4 +101,7 @@ def render(data, progress):
         raise RuntimeError(f'Astra CPU error {status}')
     if not np.isfinite(output).all():
         raise FloatingPointError('Astra returned invalid pixel values')
+    data['stats'] = dict(paths=int(stats[0]), mean_spp=int(stats[0])/(w*h),
+                        bvh_us=int(stats[1]), reused=bool(stats[2]))
+    print('Astra CPU stats', data['stats'], flush=True)
     return output

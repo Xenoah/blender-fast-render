@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod bvh;
+#[no_mangle]
+pub extern "C" fn astra_clear_cache() {
+    bvh::clear_cache();
+}
+mod adaptive;
 mod integrator;
 mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x06030101
+    0x06030201
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and
@@ -35,13 +40,14 @@ use tiles::{Plan, Progress};
 
 /// # Safety
 /// All buffers must be aligned and live for the synchronous call. config is
-/// [w,h,spp,bounces,tile,threads,seed,n_tri,n_mat,n_light,n_texels,exact_shadows]. Input arrays must
+/// [w,h,spp,bounces,tile,threads,seed,n_tri,n_mat,n_light,n_texels,exact_shadows,mode,min_spp,noise_ppm,cache]. Input arrays must
 /// have the indicated row count. UV rows are per triangle and optional
 /// if n_texels=0. The disjoint writable output has w*h rows.
+/// Optional stats must be writable and disjoint, three u64 values.
 /// Progress runs only on the caller's thread and must not unwind.
 #[no_mangle]
 pub unsafe extern "C" fn astra_render(
-    config: *const [u32; 12],
+    config: *const [u32; 16],
     camera: *const [f32; 24],
     tri: *const [f32; 24],
     mat: *const [f32; 12],
@@ -50,6 +56,7 @@ pub unsafe extern "C" fn astra_render(
     texels: *const [f32; 4],
     output: *mut [f32; 4],
     progress: Option<Progress>,
+    stats: *mut [u64; 3],
 ) -> i32 {
     if config.is_null()
         || camera.is_null()
@@ -60,13 +67,18 @@ pub unsafe extern "C" fn astra_render(
     {
         return -1;
     }
-    std::panic::catch_unwind(|| {
-        let [width, height, samples, bounces, tile, threads, seed, nt, nm, nl, np, exact] = *config;
+    let render_one = || {
+        let [width, height, samples, bounces, tile, threads, seed, nt, nm, nl, np, exact, mode, minimum, ppm, cache] =
+            *config;
         let (w, h) = (width as usize, height as usize);
         if w == 0
             || h == 0
             || w * h > 268435456
             || !(1..=65536).contains(&samples)
+            || mode > 2
+            || !(2..=65536).contains(&minimum)
+            || !(1000..=1000000).contains(&ppm)
+            || cache > 1
             || bounces > 32
             || !(4..=128).contains(&tile)
             || threads > 256
@@ -102,8 +114,18 @@ pub unsafe extern "C" fn astra_render(
             }
             Some(atlas)
         };
+        let workers = if threads == 0 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(256)
+        } else {
+            threads as usize
+        };
+        let started = std::time::Instant::now();
+        let (mesh, reused) = bvh::Mesh::cached(tris, cache != 0, workers);
+        let build_us = started.elapsed().as_micros() as u64;
         let scene = Scene {
-            mesh: bvh::Mesh::new(tris),
+            mesh,
             atlas,
             exact_shadows: exact != 0,
             mats: materials.iter().map(Material::new).collect(),
@@ -118,27 +140,27 @@ pub unsafe extern "C" fn astra_render(
             w,
             h,
             tile: tile as usize,
-            threads: if threads == 0 {
-                std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .min(256)
-            } else {
-                threads as usize
-            },
+            threads: workers,
             samples,
+            mode,
+            minimum: minimum.min(samples),
+            noise: ppm as f32 * 1.0e-6,
             seed,
         };
-        if plan.render(
+        if let Some(paths) = plan.render(
             &scene,
             std::slice::from_raw_parts_mut(output, w * h),
             progress,
         ) {
+            if !stats.is_null() {
+                *stats = [paths, build_us, reused as u64];
+            }
             0
         } else {
             1
         }
-    })
-    .unwrap_or(-4)
+    };
+    std::panic::catch_unwind(render_one).unwrap_or(-4)
 }
 
 #[cfg(test)]

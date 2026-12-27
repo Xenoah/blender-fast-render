@@ -40,7 +40,13 @@ struct Prim {
     center: V,
     index: u32,
 }
-fn build_inner(nodes: &mut Vec<Node>, p: &mut [Prim], offset: usize, depth: u32) -> usize {
+fn build_inner(
+    nodes: &mut Vec<Node>,
+    p: &mut [Prim],
+    offset: usize,
+    depth: u32,
+    workers: usize,
+) -> usize {
     let mut bounds = Bound::EMPTY;
     let mut cb = Bound::EMPTY;
     for prim in p.iter() {
@@ -102,8 +108,39 @@ fn build_inner(nodes: &mut Vec<Node>, p: &mut [Prim], offset: usize, depth: u32)
         }
         if mid > 0 && mid < p.len() {
             let (l, r) = p.split_at_mut(mid);
-            let a = build_inner(nodes, l, offset, depth + 1);
-            let b = build_inner(nodes, r, offset + mid, depth + 1);
+            // Only split sufficiently large subtrees. Append the right-hand
+            // nodes in the original depth-first order to preserve all ties.
+            let (a, b) = if workers > 1 && l.len().min(r.len()) >= 8192 {
+                let left_workers = (workers * l.len() / (l.len() + r.len())).clamp(1, workers - 1);
+                std::thread::scope(|scope| {
+                    let job = scope.spawn(move || {
+                        let mut right = Vec::with_capacity(r.len());
+                        build_inner(
+                            &mut right,
+                            r,
+                            offset + mid,
+                            depth + 1,
+                            workers - left_workers,
+                        );
+                        right
+                    });
+                    let a = build_inner(nodes, l, offset, depth + 1, left_workers);
+                    let b = nodes.len();
+                    let mut right = job.join().expect("BVH worker");
+                    for node in &mut right {
+                        if node.right > 0 {
+                            node.left += b as u32;
+                            node.right += b as i32;
+                        }
+                    }
+                    nodes.append(&mut right);
+                    (a, b)
+                })
+            } else {
+                let a = build_inner(nodes, l, offset, depth + 1, workers);
+                let b = build_inner(nodes, r, offset + mid, depth + 1, workers);
+                (a, b)
+            };
             nodes[root].left = a as u32;
             nodes[root].right = b as i32;
         }
@@ -111,6 +148,9 @@ fn build_inner(nodes: &mut Vec<Node>, p: &mut [Prim], offset: usize, depth: u32)
     root
 }
 pub fn build(tri: &[[f32; 24]]) -> (Vec<Node>, Vec<u32>) {
+    build_with(tri, 1)
+}
+pub(super) fn build_with(tri: &[[f32; 24]], workers: usize) -> (Vec<Node>, Vec<u32>) {
     let mut p: Vec<_> = tri
         .iter()
         .enumerate()
@@ -128,23 +168,116 @@ pub fn build(tri: &[[f32; 24]]) -> (Vec<Node>, Vec<u32>) {
         .collect();
     let mut nodes = Vec::with_capacity(tri.len());
     if !p.is_empty() {
-        build_inner(&mut nodes, &mut p, 0, 0);
+        build_inner(&mut nodes, &mut p, 0, 0, workers.min(16));
     }
     (nodes, p.iter().map(|v| v.index).collect())
 }
 
 // Geometry used on every ray is stored in leaf order. Normals and material
 // stay in the original table and are fetched only for the winning triangle.
+use std::sync::{Arc, Mutex};
+const CACHE_MAX: usize = 256 * 1024 * 1024;
+struct Cache {
+    positions: Vec<[u32; 9]>,
+    nodes: Arc<Vec<Wide>>,
+    packets: Arc<Vec<Packet>>,
+}
+// Bounded one-entry acceleration cache. Never retain a Blender or NumPy pointer.
+// A full position comparison avoids stale results even after remeshing, reordered
+// instances, or changes smaller than a hash tolerance. Shading always reads raw.
+static PREVIOUS: Mutex<Option<Cache>> = Mutex::new(None);
+pub fn clear_cache() {
+    *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 pub struct Mesh<'a> {
-    nodes: Vec<Wide>,
-    compact: Vec<Tri>,
+    nodes: Arc<Vec<Wide>>,
+    packets: Arc<Vec<Packet>>,
     pub raw: &'a [[f32; 24]],
 }
-struct Tri {
-    a: V,
-    e1: V,
-    e2: V,
-    index: u32,
+#[repr(C, align(16))]
+#[derive(Default)]
+// Four triangles in structure-of-arrays form. Intersect them in parallel,
+// preserving scalar dot-product order, strict bounds and first-hit ties.
+struct Packet {
+    a: [[f32; 4]; 3],
+    e1: [[f32; 4]; 3],
+    e2: [[f32; 4]; 3],
+    indices: [u32; 4],
+}
+impl Packet {
+    #[inline(always)]
+    fn test<const ANY: bool>(&self, ray: &Ray, t_min: f32, t_max: f32) -> Option<Hit> {
+        use std::arch::x86_64::*;
+        // Safety: x86-64 SSE2, each vector load and store covers four valid floats.
+        unsafe {
+            let x = _mm_set1_ps(ray.d.0);
+            let y = _mm_set1_ps(ray.d.1);
+            let z = _mm_set1_ps(ray.d.2);
+            let [a, b, c] = self.e1.each_ref().map(|e| _mm_loadu_ps(e.as_ptr()));
+            let [l, m, n] = self.e2.each_ref().map(|e| _mm_loadu_ps(e.as_ptr()));
+            let p0 = _mm_sub_ps(_mm_mul_ps(y, n), _mm_mul_ps(z, m));
+            let p1 = _mm_sub_ps(_mm_mul_ps(z, l), _mm_mul_ps(x, n));
+            let p2 = _mm_sub_ps(_mm_mul_ps(x, m), _mm_mul_ps(y, l));
+            let dot = |x, y, z, a, b, c| {
+                _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(x, a), _mm_mul_ps(y, b)),
+                    _mm_mul_ps(z, c),
+                )
+            };
+            let det = dot(a, b, c, p0, p1, p2);
+            let one = _mm_set1_ps(1.);
+            let zero = _mm_setzero_ps();
+            let valid = _mm_cmpge_ps(_mm_andnot_ps(_mm_set1_ps(-0.), det), _mm_set1_ps(1e-16));
+            // Replace rejected determinants with 1 before the reciprocal.
+            let inv = _mm_div_ps(
+                one,
+                _mm_or_ps(_mm_and_ps(valid, det), _mm_andnot_ps(valid, one)),
+            );
+            let s0 = _mm_sub_ps(_mm_set1_ps(ray.o.0), _mm_loadu_ps(self.a[0].as_ptr()));
+            let s1 = _mm_sub_ps(_mm_set1_ps(ray.o.1), _mm_loadu_ps(self.a[1].as_ptr()));
+            let s2 = _mm_sub_ps(_mm_set1_ps(ray.o.2), _mm_loadu_ps(self.a[2].as_ptr()));
+            let u = _mm_mul_ps(dot(s0, s1, s2, p0, p1, p2), inv);
+            let mask = _mm_and_ps(
+                valid,
+                _mm_and_ps(_mm_cmpge_ps(u, zero), _mm_cmple_ps(u, one)),
+            );
+            let q0 = _mm_sub_ps(_mm_mul_ps(s1, c), _mm_mul_ps(s2, b));
+            let q1 = _mm_sub_ps(_mm_mul_ps(s2, a), _mm_mul_ps(s0, c));
+            let q2 = _mm_sub_ps(_mm_mul_ps(s0, b), _mm_mul_ps(s1, a));
+            let v = _mm_mul_ps(dot(x, y, z, q0, q1, q2), inv);
+            let t = _mm_mul_ps(dot(l, m, n, q0, q1, q2), inv);
+            let inside = _mm_and_ps(_mm_cmpge_ps(v, zero), _mm_cmple_ps(_mm_add_ps(u, v), one));
+            let hit = _mm_and_ps(
+                _mm_cmpgt_ps(t, _mm_set1_ps(t_min)),
+                _mm_cmplt_ps(t, _mm_set1_ps(t_max)),
+            );
+            let mut bits = _mm_movemask_ps(_mm_and_ps(_mm_and_ps(mask, inside), hit)) as u32;
+            if bits == 0 {
+                return None;
+            }
+            let mut ts = [0.; 4];
+            let mut us = [0.; 4];
+            let mut vs = [0.; 4];
+            _mm_storeu_ps(ts.as_mut_ptr(), t);
+            _mm_storeu_ps(us.as_mut_ptr(), u);
+            _mm_storeu_ps(vs.as_mut_ptr(), v);
+            let mut i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            while !ANY && bits != 0 {
+                let j = bits.trailing_zeros() as usize;
+                if ts[j] < ts[i] {
+                    i = j;
+                }
+                bits &= bits - 1;
+            }
+            Some(Hit {
+                index: self.indices[i] as usize,
+                t: ts[i],
+                u: us[i],
+                v: vs[i],
+            })
+        }
+    }
 }
 #[derive(Clone, Copy)]
 pub struct Hit {
@@ -258,28 +391,93 @@ impl Wide {
     }
 }
 impl<'a> Mesh<'a> {
-    pub fn new(raw: &'a [[f32; 24]]) -> Self {
-        let (nodes, order) = build(raw);
-        let compact = order
-            .into_iter()
-            .map(|index| {
-                let r = &raw[index as usize];
-                let a = V::of(r);
-                Tri {
-                    a,
-                    e1: V::of(&r[3..]) - a,
-                    e2: V::of(&r[6..]) - a,
-                    index,
+    pub fn cached(raw: &'a [[f32; 24]], enabled: bool, workers: usize) -> (Self, bool) {
+        if !enabled || raw.len() < 64 || raw.len() * 36 > CACHE_MAX {
+            clear_cache();
+            return (Self::parallel(raw, workers), false);
+        }
+        fn bits(t: &[f32; 24]) -> [u32; 9] {
+            std::array::from_fn(|i| t[i].to_bits())
+        }
+        {
+            let mut guard = PREVIOUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = guard.as_ref() {
+                if c.positions.len() == raw.len()
+                    && raw.iter().zip(&c.positions).all(|(t, p)| bits(t) == *p)
+                {
+                    return (
+                        Self {
+                            nodes: c.nodes.clone(),
+                            packets: c.packets.clone(),
+                            raw,
+                        },
+                        true,
+                    );
                 }
-            })
-            .collect();
+            }
+            *guard = None;
+        }
+        let mesh = Self::parallel(raw, workers);
+        let size = raw.len() * 36
+            + mesh.nodes.capacity() * std::mem::size_of::<Wide>()
+            + mesh.packets.capacity() * std::mem::size_of::<Packet>();
+        if size <= CACHE_MAX {
+            let entry = Cache {
+                positions: raw.iter().map(bits).collect(),
+                nodes: mesh.nodes.clone(),
+                packets: mesh.packets.clone(),
+            };
+            *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = Some(entry);
+        }
+        (mesh, false)
+    }
+    #[cfg(test)]
+    pub fn new(raw: &'a [[f32; 24]]) -> Self {
+        Self::parallel(raw, 1)
+    }
+    fn parallel(raw: &'a [[f32; 24]], workers: usize) -> Self {
+        let (nodes, order) = build_with(raw, workers);
         let mut packed = Vec::with_capacity(nodes.len() / 3);
         if !nodes.is_empty() {
             pack(&nodes, 0, &mut packed);
         }
+        // Packet indices replace primitive offsets only in the CPU tree. The
+        // binary hierarchy and triangle permutation exported to OpenGL are unchanged.
+        let packet_count = nodes
+            .iter()
+            .filter(|n| n.right < 0)
+            .map(|n| (-n.right as usize).div_ceil(4))
+            .sum();
+        drop(nodes);
+        let mut packets = Vec::with_capacity(packet_count);
+        for node in &mut packed {
+            for lane in 0..4 {
+                let count = node.count[lane];
+                if count == 0 || count == u32::MAX {
+                    continue;
+                }
+                let start = node.link[lane] as usize;
+                node.link[lane] = packets.len() as u32;
+                node.count[lane] = count.div_ceil(4);
+                for group in order[start..start + count as usize].chunks(4) {
+                    // Padding is degenerate and rejected by the determinant mask.
+                    let mut packet = Packet::default();
+                    for (i, &index) in group.iter().enumerate() {
+                        let r = &raw[index as usize];
+                        for dim in 0..3 {
+                            packet.a[dim][i] = r[dim];
+                            packet.e1[dim][i] = r[dim + 3] - r[dim];
+                            packet.e2[dim][i] = r[dim + 6] - r[dim];
+                        }
+                        packet.indices[i] = index;
+                    }
+                    packets.push(packet);
+                }
+            }
+        }
         Self {
-            nodes: packed,
-            compact,
+            nodes: Arc::new(packed),
+            packets: Arc::new(packets),
             raw,
         }
     }
@@ -287,17 +485,31 @@ impl<'a> Mesh<'a> {
         self.nodes.first()?;
         let mut found = None;
         // At most three pending siblings per collapsed level, max binary depth 48.
-        let mut stack = [(0u32, 0u32, 0f32); 76];
+        let mut stack = [std::mem::MaybeUninit::<(u32, u32, f32)>::uninit(); 76];
+        stack[0].write((0, 0, 0.));
         let mut n = 1;
-        while n > 0 {
+        'root: while n > 0 {
             n -= 1;
-            let (id, count, t) = stack[n];
+            // SAFETY: every entry in 0..n was initialized before the pop.
+            let (mut id, mut count, t) = unsafe { stack[n].assume_init() };
             if t >= t_max {
                 continue;
             }
-            if count == 0 {
+            while count == 0 {
                 let node = &self.nodes[id as usize];
                 let (mut mask, times) = node.entries(ray, t_min, t_max);
+                if mask == 0 {
+                    continue 'root;
+                }
+                let k = mask.trailing_zeros() as usize;
+                if mask & (mask - 1) == 0 {
+                    if node.count[k] == u32::MAX || times[k] >= t_max {
+                        continue 'root;
+                    }
+                    count = node.count[k];
+                    id = node.link[k];
+                    continue;
+                }
                 let base = n;
                 while mask != 0 {
                     let k = mask.trailing_zeros() as usize;
@@ -307,45 +519,24 @@ impl<'a> Mesh<'a> {
                     }
                     let time = times[k];
                     let mut j = n;
-                    while j > base && stack[j - 1].2 < time {
+                    // SAFETY: j-1 is below n, which is the initialized prefix.
+                    while j > base && unsafe { stack[j - 1].assume_init() }.2 < time {
                         stack[j] = stack[j - 1];
                         j -= 1
                     }
-                    stack[j] = (node.link[k], node.count[k], time);
+                    stack[j].write((node.link[k], node.count[k], time));
                     n += 1;
                 }
-            } else {
-                let start = id as usize;
-                for tri in &self.compact[start..start + count as usize] {
-                    let p = ray.d.cross(tri.e2);
-                    let det = tri.e1.dot(p);
-                    if det.abs() < 1e-16 {
-                        continue;
+                continue 'root;
+            }
+            let start = id as usize;
+            for packet in &self.packets[start..start + count as usize] {
+                if let Some(h) = packet.test::<ANY>(ray, t_min, t_max) {
+                    if ANY {
+                        return Some(h);
                     }
-                    let inv = 1. / det;
-                    let s = ray.o - tri.a;
-                    let u = s.dot(p) * inv;
-                    if !(0.0..=1.0).contains(&u) {
-                        continue;
-                    }
-                    let q = s.cross(tri.e1);
-                    let v = ray.d.dot(q) * inv;
-                    if v < 0. || u + v > 1. {
-                        continue;
-                    }
-                    let t = tri.e2.dot(q) * inv;
-                    if t > t_min && t < t_max {
-                        found = Some(Hit {
-                            index: tri.index as usize,
-                            t,
-                            u,
-                            v,
-                        });
-                        if ANY {
-                            return found;
-                        }
-                        t_max = t;
-                    }
+                    t_max = h.t;
+                    found = Some(h);
                 }
             }
         }

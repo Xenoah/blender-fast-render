@@ -17,7 +17,7 @@ p.add_argument('--repeat',type=int,default=0)
 p.add_argument('--all-lights',action='store_true')
 p.add_argument('--seed',type=int,default=42)
 args=p.parse_args(sys.argv[sys.argv.index('--')+1:])
-assert cpu.library().astra_version()==0x06030101
+assert cpu.library().astra_version() in (0x06030101,0x06030201)
 s=bpy.context.scene
 a,r,c=s.astra,s.render,s.cycles
 assert s.camera.data.lens==50 and len(s.objects)==738
@@ -45,7 +45,12 @@ info=dict(blender=bpy.app.version_string,addon=astra_ultra.bl_info['version'],
           camera_mm=s.camera.data.lens,objects=len(s.objects),lights=5,all_lights=a.exact_shadows,
           transform=s.view_settings.view_transform,look=s.view_settings.look,
           denoise=c.use_denoising,adaptive=c.use_adaptive_sampling,filter=c.pixel_filter_type,
+          cpu_sampling=getattr(a,'sampling','FIXED') if args.backend=='CPU' else None,
+          minimum=getattr(a,'min_samples',None),noise_threshold=getattr(a,'noise',None),
+          reuse_cpu_bvh=getattr(a,'reuse_bvh',False),
           measurements=[])
+if args.backend=='CPU':
+    info.update(adaptive=info['cpu_sampling']!='FIXED',denoise=info['cpu_sampling']=='GUIDED')
 print('INSTALLED',astra_ultra.__file__, flush=True)
 for i in range(args.repeat+1):
     stem=args.stem+('' if not args.repeat else ('_cold' if i==0 else f'_{i}'))

@@ -23,7 +23,9 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
     let lights = [[
         0., 0., 1., 1., 2., 2., 2., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
     ]; 3];
-    let cfg = [19, 17, 8, 3, tile, threads, 42, 1, 1, 3, 0, 0];
+    let cfg = [
+        19, 17, 8, 3, tile, threads, 42, 1, 1, 3, 0, 0, 0, 4, 240000, 0,
+    ];
     let mut out = vec![[0.; 4]; 19 * 17];
     let result = unsafe {
         astra_render(
@@ -36,6 +38,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
             std::ptr::null(),
             out.as_mut_ptr(),
             None,
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(result, 0);
@@ -46,7 +49,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
 fn abi_layout() {
     assert_eq!(std::mem::size_of::<V>(), 12);
     assert_eq!(std::mem::size_of::<bvh::Node>(), 32);
-    assert_eq!(astra_version(), 0x06030101);
+    assert_eq!(astra_version(), 0x06030201);
 }
 #[test]
 fn parallel_slab_clipping_and_nearest() {
@@ -115,13 +118,13 @@ fn deterministic_tiles_and_partial_edges() {
 fn ffi_rejects_invalid_metadata_and_cancel() {
     let m = [[0.; 12]];
     let l = [[0.; 16]];
-    let bad = [19, 17, 8, 3, 0, 4, 42, 1, 1, 1, 0, 0];
-    let good = [19, 17, 8, 3, 8, 4, 42, 1, 1, 1, 0, 0];
+    let bad = [19, 17, 8, 3, 0, 4, 42, 1, 1, 1, 0, 0, 0, 4, 240000, 0];
+    let good = [19, 17, 8, 3, 8, 4, 42, 1, 1, 1, 0, 0, 0, 4, 240000, 0];
     let mut out = vec![[0.; 4]; 19 * 17];
     extern "C" fn cancel(_: f32) -> i32 {
         1
     }
-    let mut run = |cfg: &[u32; 12], tri: &[f32; 24]| unsafe {
+    let mut run = |cfg: &[u32; 16], tri: &[f32; 24]| unsafe {
         astra_render(
             cfg,
             &camera(),
@@ -132,6 +135,7 @@ fn ffi_rejects_invalid_metadata_and_cancel() {
             std::ptr::null(),
             out.as_mut_ptr(),
             Some(cancel),
+            std::ptr::null_mut(),
         )
     };
     let mut t = triangle(0., 0.);
@@ -157,4 +161,59 @@ fn empty_and_transparent() {
         scene.sample(0, 0, sampling::Stream::new(1, 1, 1)),
         (V::ZERO, 0.)
     );
+}
+
+#[test]
+fn parallel_bvh_preserves_order() {
+    let t: Vec<_> = (0..40000)
+        .map(|i| triangle((i % 200) as f32, (i / 200) as f32))
+        .collect();
+    let (tree, order) = bvh::build(&t);
+    let (multi, perm) = bvh::build_with(&t, 4);
+    assert_eq!(perm, order);
+    assert_eq!(tree.len(), multi.len());
+    for (a, b) in tree.iter().zip(multi) {
+        assert_eq!((a.lo, a.hi, a.left, a.right), (b.lo, b.hi, b.left, b.right));
+    }
+}
+
+#[test]
+fn adaptive_modes_are_reproducible() {
+    fn run(mode: u32, tile: u32, workers: u32, minimum: u32) -> (Vec<[f32; 4]>, u64) {
+        let cfg = [
+            19, 17, 8, 3, tile, workers, 42, 1, 1, 3, 0, 0, mode, minimum, 240000, 0,
+        ];
+        let tri = [triangle(0., 0.)];
+        let m = [[0.7, 0.3, 0.1, 0., 0., 0., 0., 0.4, 1.5, 0., 0., 0.]];
+        let l = [[
+            0., 0., 1., 1., 2., 2., 2., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+        ]; 3];
+        let mut out = vec![[0.; 4]; 19 * 17];
+        let mut stats = [0u64; 3];
+        let status = unsafe {
+            astra_render(
+                &cfg,
+                &camera(),
+                tri.as_ptr(),
+                m.as_ptr(),
+                l.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                None,
+                &mut stats,
+            )
+        };
+        assert_eq!(status, 0);
+        (out, stats[0])
+    }
+    let fixed = run(0, 4, 1, 4);
+    assert_eq!(fixed.1, 19 * 17 * 8);
+    assert_eq!(run(1, 8, 4, 8), fixed);
+    for mode in [1, 2] {
+        let a = run(mode, 4, 1, 4);
+        assert_eq!(a, run(mode, 7, 4, 4));
+        assert!(a.1 >= 19 * 17 * 4 && a.1 < fixed.1);
+        assert_eq!(a.0[0], [0.25, 0.5, 1., 1.]);
+    }
 }

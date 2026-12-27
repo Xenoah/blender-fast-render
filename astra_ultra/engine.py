@@ -5,7 +5,7 @@ import time
 import traceback
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
 
 from . import cpu, dlss, export, gl, temporal, vulkan
 
@@ -56,6 +56,16 @@ class AstraOptions(bpy.types.PropertyGroup):
     threads: IntProperty(name="Threads", default=0, min=0, max=256,
                          description="0 detects available parallelism")
     tile: IntProperty(name="Tile Size", default=16, min=4, max=128)
+    sampling: EnumProperty(
+        name="CPU Sampling", default='FIXED', items=[
+            ('FIXED', "Fixed", "Trace all samples, no filtering"),
+            ('GUIDED', "Adaptive + Filter", "Stop converged pixels early and apply an edge-aware filter. May soften detail"),
+            ('ADAPTIVE', "Adaptive", "Stop converged pixels early. No spatial filtering")])
+    min_samples: IntProperty(name="Minimum Samples", default=4, min=2, max=65536, soft_max=32)
+    noise: FloatProperty(name="Noise Threshold", default=.24, min=.001, max=1., precision=3,
+        description="Estimated standard error relative to brightness plus a dark-region floor")
+    reuse_bvh: BoolProperty(name="Reuse CPU BVH", default=True,
+        description="Keep one bounded geometry cache. Recheck positions before every reuse")
     exact_shadows: BoolProperty(name="Sample all lights", default=False,
         description="Trace a shadow ray for every light on CPU. Reduces noise in multi-light scenes")
     fallback: BoolProperty(name="Allow CPU fallback", default=False,
@@ -102,12 +112,24 @@ class ASTRA_PT_render(bpy.types.Panel):
         if a.device != 'CPU':
             ui.prop(a, "fallback")
         ui.use_property_split = True
-        for key in ('samples', 'bounces', 'seed'):
-            ui.prop(a, key)
+        adaptive = a.device == 'CPU' and a.sampling != 'FIXED'
+        if a.device == 'CPU':
+            ui.prop(a, "sampling")
+        ui.prop(a, "samples", text="Max Samples" if adaptive else "Samples")
+        if adaptive:
+            ui.prop(a, "min_samples")
+            ui.prop(a, "noise")
+            if a.min_samples >= a.samples:
+                ui.label(text="All samples will be used", icon='INFO')
+            if a.sampling == 'GUIDED':
+                ui.label(text="Filter may soften detail", icon='INFO')
+        ui.prop(a, "bounces")
+        ui.prop(a, "seed")
         if a.device == 'CPU' or a.fallback:
             ui.prop(a, 'threads')
             ui.prop(a, 'tile')
             ui.prop(a, 'exact_shadows')
+            ui.prop(a, 'reuse_bvh')
         ui.prop(context.scene.render, 'film_transparent')
 
 
@@ -135,14 +157,18 @@ class AstraEngine(bpy.types.RenderEngine):
             self.update_stats("Astra", "Collecting evaluated scene")
             data, warnings = export.collect(depsgraph, w, h)
             data['exact_shadows'] = a.exact_shadows
+            data['reuse_bvh'] = a.reuse_bvh
+            if a.device == 'CPU':
+                data.update(sampling=a.sampling,min_samples=a.min_samples,noise=a.noise)
             for warning in sorted(warnings):
                 self.report({'WARNING'}, "Astra: " + warning)
             converted = time.perf_counter()
             device = a.device
 
+            label = 'max spp' if data.get('sampling','FIXED') != 'FIXED' else 'spp'
             def progress(fraction):
                 self.update_progress(fraction)
-                self.update_stats("Astra " + device, f"{a.samples} spp   {fraction:.0%}")
+                self.update_stats("Astra " + device, f"{a.samples} {label}   {fraction:.0%}")
                 return self.test_break()
 
             if progress(0.0):
@@ -189,7 +215,7 @@ class AstraEngine(bpy.types.RenderEngine):
             if commit:
                 committed = commit()
             end = time.perf_counter()
-            print(f"Astra6.3 Ultra {device} | {w}x{h} {a.samples} spp | "
+            print(f"Astra6.3 Ultra {device} | {w}x{h} {a.samples} {label} | "
                   f"{len(data['tri'])} tris | export {converted-start:.4f}s | "
                   f"backend {traced-converted:.4f}s | write {end-traced:.4f}s", flush=True)
         except InterruptedError:
@@ -231,6 +257,7 @@ def register():
 def unregister():
     temporal.clear()
     dlss.shutdown()
+    cpu.clear_cache()
     _status.clear()
     for engines in _compat:
         engines.discard(ID)
