@@ -46,7 +46,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
 fn abi_layout() {
     assert_eq!(std::mem::size_of::<V>(), 12);
     assert_eq!(std::mem::size_of::<bvh::Node>(), 32);
-    assert_eq!(astra_version(), 0x06030001);
+    assert_eq!(astra_version(), 0x06030101);
 }
 #[test]
 fn parallel_slab_clipping_and_nearest() {

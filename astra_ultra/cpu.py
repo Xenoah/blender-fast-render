@@ -18,7 +18,7 @@ def library():
         raise RuntimeError("Astra requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x06030001:
+    if dll.astra_version() != 0x06030101:
         raise RuntimeError("Mismatched Astra library. Reinstall the complete Blender add-on")
     return dll
 

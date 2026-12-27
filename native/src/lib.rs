@@ -5,7 +5,7 @@ mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x06030001
+    0x06030101
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and
@@ -143,3 +143,5 @@ pub unsafe extern "C" fn astra_render(
 
 #[cfg(test)]
 mod tests;
+
+mod vulkan;
