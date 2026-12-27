@@ -136,7 +136,7 @@ pub fn build(tri: &[[f32; 24]]) -> (Vec<Node>, Vec<u32>) {
 // Geometry used on every ray is stored in leaf order. Normals and material
 // stay in the original table and are fetched only for the winning triangle.
 pub struct Mesh<'a> {
-    nodes: Vec<Node>,
+    nodes: Vec<Wide>,
     compact: Vec<Tri>,
     pub raw: &'a [[f32; 24]],
 }
@@ -173,18 +173,87 @@ impl Ray {
             inv: V(inv(d.0), inv(d.1), inv(d.2)),
         }
     }
-    #[inline(always)]
-    fn entry(&self, node: &Node, min_t: f32, max_t: f32) -> f32 {
-        let a = (node.lo - self.o) * self.inv;
-        let b = (node.hi - self.o) * self.inv;
-        let lo = a.low(b);
-        let hi = a.high(b);
-        let t = max(lo.max(), min_t);
-        let exit = min(-(-hi).max(), max_t);
-        if t <= exit {
-            t
+}
+// Collapse two levels of the binary SAH hierarchy into a four-lane node.
+// A node occupies two aligned cache lines, including the four child links.
+#[repr(C, align(64))]
+#[derive(Default)]
+struct Wide {
+    lx: [f32; 4],
+    hx: [f32; 4],
+    ly: [f32; 4],
+    hy: [f32; 4],
+    lz: [f32; 4],
+    hz: [f32; 4],
+    link: [u32; 4],
+    count: [u32; 4],
+}
+fn pack(tree: &[Node], id: usize, out: &mut Vec<Wide>) -> u32 {
+    let here = out.len();
+    out.push(Wide::default());
+    let mut w = Wide {
+        count: [u32::MAX; 4],
+        ..Default::default()
+    };
+    let mut targets = [id; 4];
+    let mut len = 1;
+    if tree[id].right > 0 {
+        len = 0;
+        for i in [tree[id].left as usize, tree[id].right as usize] {
+            let kid = tree[i];
+            if kid.right < 0 {
+                targets[len] = i;
+                len += 1
+            } else {
+                targets[len] = kid.left as usize;
+                targets[len + 1] = kid.right as usize;
+                len += 2
+            }
+        }
+    }
+    for (k, &i) in targets[..len].iter().enumerate() {
+        let n = tree[i];
+        w.lx[k] = n.lo.0;
+        w.ly[k] = n.lo.1;
+        w.lz[k] = n.lo.2;
+        w.hx[k] = n.hi.0;
+        w.hy[k] = n.hi.1;
+        w.hz[k] = n.hi.2;
+        if n.right < 0 {
+            w.link[k] = n.left;
+            w.count[k] = (-n.right) as u32;
         } else {
-            f32::INFINITY
+            w.link[k] = pack(tree, i, out);
+            w.count[k] = 0;
+        }
+    }
+    out[here] = w;
+    here as u32
+}
+impl Wide {
+    #[inline(always)]
+    fn entries(&self, ray: &Ray, t_min: f32, t_max: f32) -> (u32, [f32; 4]) {
+        use std::arch::x86_64::*;
+        // Safety: SSE2 is baseline for the two x86-64 targets. Each load/store
+        // reads/writes exactly one complete four-float array, without alignment assumptions.
+        unsafe {
+            #[inline(always)]
+            unsafe fn slab(l: &[f32; 4], h: &[f32; 4], o: f32, inv: f32) -> (__m128, __m128) {
+                let v = _mm_set1_ps(inv);
+                let p = _mm_set1_ps(o);
+                let a = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(l.as_ptr()), p), v);
+                let b = _mm_mul_ps(_mm_sub_ps(_mm_loadu_ps(h.as_ptr()), p), v);
+                (_mm_min_ps(a, b), _mm_max_ps(a, b))
+            }
+            let (x0, x1) = slab(&self.lx, &self.hx, ray.o.0, ray.inv.0);
+            let (y0, y1) = slab(&self.ly, &self.hy, ray.o.1, ray.inv.1);
+            let (z0, z1) = slab(&self.lz, &self.hz, ray.o.2, ray.inv.2);
+            let near = _mm_max_ps(_mm_max_ps(x0, y0), _mm_max_ps(z0, _mm_set1_ps(t_min)));
+            let far = _mm_min_ps(_mm_min_ps(x1, y1), _mm_min_ps(z1, _mm_set1_ps(t_max)));
+            let mask = _mm_movemask_ps(_mm_cmple_ps(near, far));
+            let mut t = [0.; 4];
+            _mm_storeu_ps(t.as_mut_ptr(), near);
+            (mask as u32, t)
         }
     }
 }
@@ -204,26 +273,50 @@ impl<'a> Mesh<'a> {
                 }
             })
             .collect();
+        let mut packed = Vec::with_capacity(nodes.len() / 3);
+        if !nodes.is_empty() {
+            pack(&nodes, 0, &mut packed);
+        }
         Self {
-            nodes,
+            nodes: packed,
             compact,
             raw,
         }
     }
     pub fn trace<const ANY: bool>(&self, ray: &Ray, t_min: f32, mut t_max: f32) -> Option<Hit> {
-        let root = self.nodes.first()?;
-        if ray.entry(root, t_min, t_max) >= t_max {
-            return None;
-        }
+        self.nodes.first()?;
         let mut found = None;
-        let mut stack = [(0usize, 0f32); 50];
-        let mut n = 0;
-        let mut id = 0;
-        'visit: loop {
-            let node = &self.nodes[id];
-            if node.right < 0 {
-                let start = node.left as usize;
-                for tri in &self.compact[start..start + (-node.right) as usize] {
+        // At most three pending siblings per collapsed level, max binary depth 48.
+        let mut stack = [(0u32, 0u32, 0f32); 76];
+        let mut n = 1;
+        while n > 0 {
+            n -= 1;
+            let (id, count, t) = stack[n];
+            if t >= t_max {
+                continue;
+            }
+            if count == 0 {
+                let node = &self.nodes[id as usize];
+                let (mut mask, times) = node.entries(ray, t_min, t_max);
+                let base = n;
+                while mask != 0 {
+                    let k = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    if node.count[k] == u32::MAX {
+                        continue;
+                    }
+                    let time = times[k];
+                    let mut j = n;
+                    while j > base && stack[j - 1].2 < time {
+                        stack[j] = stack[j - 1];
+                        j -= 1
+                    }
+                    stack[j] = (node.link[k], node.count[k], time);
+                    n += 1;
+                }
+            } else {
+                let start = id as usize;
+                for tri in &self.compact[start..start + count as usize] {
                     let p = ray.d.cross(tri.e2);
                     let det = tri.e1.dot(p);
                     if det.abs() < 1e-16 {
@@ -254,34 +347,8 @@ impl<'a> Mesh<'a> {
                         t_max = t;
                     }
                 }
-            } else {
-                let a = node.left as usize;
-                let b = node.right as usize;
-                let ta = ray.entry(&self.nodes[a], t_min, t_max);
-                let tb = ray.entry(&self.nodes[b], t_min, t_max);
-                let (near, far, tn, tf) = if ta < tb {
-                    (a, b, ta, tb)
-                } else {
-                    (b, a, tb, ta)
-                };
-                if tn < t_max {
-                    if tf < t_max {
-                        stack[n] = (far, tf);
-                        n += 1;
-                    }
-                    id = near;
-                    continue;
-                }
             }
-            while n > 0 {
-                n -= 1;
-                let (next, t) = stack[n];
-                if t < t_max {
-                    id = next;
-                    continue 'visit;
-                }
-            }
-            return found;
         }
+        found
     }
 }

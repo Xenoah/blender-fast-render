@@ -150,7 +150,11 @@ class AstraEngine(bpy.types.RenderEngine):
             traced = time.perf_counter()
             result = self.begin_result(0, 0, w, h)
             try:
-                result.layers[0].passes['Combined'].rect = rgba.reshape(-1, 4)
+                render_pass = result.layers[0].passes['Combined']
+                if hasattr(render_pass.rect, "foreach_set"):
+                    render_pass.rect.foreach_set(rgba.ravel())
+                else:
+                    render_pass.rect = rgba.reshape(-1, 4)
             except Exception:
                 self.end_result(result, cancel=True)
                 raise
