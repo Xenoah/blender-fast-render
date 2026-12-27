@@ -7,26 +7,32 @@ import traceback
 import bpy
 from bpy.props import BoolProperty, EnumProperty, IntProperty, PointerProperty
 
-from . import cpu, export, gl, nvidia
+from . import cpu, dlss, export, gl, temporal, vulkan
 
 ID = 'ASTRA_ULTRA'
 _status = {}
 _compat = []
 
 
-def check(device, refresh=False):
+def check(device, refresh=False, scene=None):
     if refresh:
-        nvidia.diagnostics.cache_clear()
         _status.pop(device, None)
     if device not in _status:
         try:
             cpu.library()
             if device == 'GL':
                 result = gl.probe()
-            elif device == 'RTX':
-                _, rt = nvidia.probe()
-                _, dl = nvidia.dlss_probe()
-                result = (False, rt + ' | ' + dl.split(' | ')[0])
+            elif device in {'RTX','VULKAN'}:
+                result = vulkan.probe(nvidia=device=='RTX')
+            elif device == 'DLSS':
+                try:
+                    gpu = vulkan.info(nvidia=True)
+                    render = scene.render
+                    w = render.resolution_x * render.resolution_percentage // 100
+                    h = render.resolution_y * render.resolution_percentage // 100
+                    result = dlss.probe(gpu['uuid'], w, h)
+                except Exception as exc:
+                    result = (False, 'DLSS requires Vulkan RTX and the optional NGX adapter | ' + str(exc))
             else:
                 result = (True, 'Rust CPU / x86-64')
         except Exception as exc:
@@ -40,7 +46,9 @@ class AstraOptions(bpy.types.PropertyGroup):
         name="Device", default='CPU', items=[
             ('CPU', "CPU", "Rust / BVH path tracer"),
             ('GL', "OpenGL", "OpenGL 4.3 compute shaders via EGL or WGL"),
-            ('RTX', "RTX / DLSS", "Diagnostics only in this build. No OptiX or DLSS integration"),
+            ('RTX', "NVIDIA RTX · Vulkan", "Requires NVIDIA RTX with KHR ray query"),
+            ('VULKAN', "Vulkan · Ray Query", "Any compatible Vulkan 1.2 GPU or software driver"),
+            ('DLSS', "RTX + DLSS SR · Optional", "Requires a separately built NVIDIA NGX adapter"),
         ])
     samples: IntProperty(name="Samples", default=16, min=1, max=65536, soft_max=256)
     bounces: IntProperty(name="Max Bounces", default=3, min=0, max=32, soft_max=12)
@@ -59,7 +67,7 @@ class ASTRA_OT_probe(bpy.types.Operator):
     bl_label = "Check device"
 
     def execute(self, context):
-        ready, message = check(context.scene.astra.device, True)
+        ready, message = check(context.scene.astra.device, True, context.scene)
         self.report({'INFO' if ready else 'WARNING'}, message)
         return {'FINISHED'}
 
@@ -77,9 +85,12 @@ class ASTRA_PT_render(bpy.types.Panel):
     def draw(self, context):
         ui = self.layout
         a = context.scene.astra
-        ui.prop(a, "device", expand=True)
-        if a.device == 'GL' and a.device not in _status:
-            ui.label(text="OpenGL 4.3 compute required")
+        ui.prop(a, "device")
+        if a.device != 'CPU' and a.device not in _status:
+            ui.label(text={'GL':'OpenGL 4.3 compute required',
+                           'VULKAN':'Vulkan 1.2 + KHR ray query',
+                           'RTX':'NVIDIA RTX + KHR ray query',
+                           'DLSS':'Requires optional NGX adapter'}[a.device])
         else:
             ready, message = check(a.device)
             box = ui.box()
@@ -108,9 +119,15 @@ class AstraEngine(bpy.types.RenderEngine):
 
     def render(self, depsgraph):
         start = time.perf_counter()
+        dlss_active = False
+        committed = False
+        commit = None
         try:
             scene = depsgraph.scene_eval
             a, render = scene.astra, scene.render
+            dlss_active = a.device == 'DLSS'
+            if not dlss_active:
+                temporal.clear()
             if render.use_border or render.use_multiview:
                 raise ValueError("Disable Render Region and Multi-View for Astra")
             w = max(1, render.resolution_x * render.resolution_percentage // 100)
@@ -131,7 +148,7 @@ class AstraEngine(bpy.types.RenderEngine):
             if progress(0.0):
                 return
             try:
-                ready, message = check(device)
+                ready, message = check(device, refresh=dlss_active, scene=scene)
                 if not ready:
                     raise RuntimeError(message)
                 if device == 'GL':
@@ -139,6 +156,12 @@ class AstraEngine(bpy.types.RenderEngine):
                     if 'software' in message.lower() or 'llvmpipe' in message.lower():
                         self.report({'WARNING'}, 'OpenGL uses software rendering: ' + message)
                     rgba = gl.render(data, progress)
+                elif device in {'RTX','VULKAN'}:
+                    if 'Software CPU' in message:
+                        self.report({'WARNING'}, 'Vulkan uses software rendering: ' + message)
+                    rgba = vulkan.render(data, progress, nvidia=device=='RTX')
+                elif dlss_active:
+                    rgba, commit = vulkan.render_dlss(scene, data, progress)
                 else:
                     rgba = cpu.render(data, progress)
             except InterruptedError:
@@ -163,6 +186,8 @@ class AstraEngine(bpy.types.RenderEngine):
                 self.end_result(result, cancel=True)
                 raise
             self.end_result(result)
+            if commit:
+                committed = commit()
             end = time.perf_counter()
             print(f"Astra6.3 Ultra {device} | {w}x{h} {a.samples} spp | "
                   f"{len(data['tri'])} tris | export {converted-start:.4f}s | "
@@ -172,6 +197,10 @@ class AstraEngine(bpy.types.RenderEngine):
         except Exception as exc:
             traceback.print_exc()
             self.report({'ERROR'}, "Astra: " + str(exc))
+        finally:
+            if dlss_active and not committed:
+                temporal.clear()
+                dlss.shutdown()
 
 
 _CLASSES = (AstraOptions, AstraEngine, ASTRA_OT_probe, ASTRA_PT_render)
@@ -200,6 +229,9 @@ def register():
 
 
 def unregister():
+    temporal.clear()
+    dlss.shutdown()
+    _status.clear()
     for engines in _compat:
         engines.discard(ID)
     _compat.clear()

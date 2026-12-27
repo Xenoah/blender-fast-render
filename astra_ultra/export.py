@@ -183,7 +183,7 @@ def _get(collection, prop, width, dtype=np.float32):
     return array.reshape(-1, width)
 
 
-def _triangles(mesh, matrix, slots, uv_layer):
+def _triangles(mesh, matrix, slots, uv_layer, topology=None):
     mesh.calc_loop_triangles()
     t = mesh.loop_triangles
     if not len(t):
@@ -203,6 +203,12 @@ def _triangles(mesh, matrix, slots, uv_layer):
     out[:, 9:18] = normals[loops].reshape(-1, 9)
     mat_ids = _get(t, 'material_index', 1, np.int32).ravel()
     out[:, 18] = np.take(slots, mat_ids, mode='clip')
+    if topology is not None:
+        # Hash connectivity in actual trace order, including mirrored winding.
+        topology.update(np.asarray((len(verts),len(t)),dtype=np.int64))
+        topology.update(np.ascontiguousarray(ids))
+        topology.update(np.ascontiguousarray(loops))
+        topology.update(np.ascontiguousarray(mat_ids))
     uv = None
     if uv_layer is not None:
         # Loop (corner) indexing preserves UV seams and reversed winding.
@@ -212,9 +218,20 @@ def _triangles(mesh, matrix, slots, uv_layer):
     return out, uv
 
 
+def _source_id(obj):
+    if obj is None:
+        return None
+    original = obj.original
+    return (original.name_full,getattr(original,'session_uid',None))
+
+
 def collect(depsgraph, width, height):
     scene = depsgraph.scene_eval
     settings = scene.astra
+    topology = None
+    if settings.device == 'DLSS':
+        import hashlib
+        topology = hashlib.blake2b(digest_size=24)
     warnings = set()
     cam = _camera(scene, width, height, warnings)
     materials = [_material(None, warnings)]
@@ -252,7 +269,12 @@ def collect(depsgraph, width, height):
                     index = indices[key]
                     textured |= bool(materials[index][10])
                     slots.append(index)
-                chunk = _triangles(mesh,transform,slots or [0],layer if textured else None)
+                if topology is not None:
+                    identity = (_source_id(obj),_source_id(obj.original.data),
+                                _source_id(instance.parent),tuple(instance.persistent_id),
+                                bool(instance.is_instance),int(instance.random_id))
+                    topology.update(repr(identity).encode('utf8','surrogatepass'))
+                chunk = _triangles(mesh,transform,slots or [0],layer if textured else None,topology)
                 if chunk is not None:
                     geometry,uv = chunk
                     triangles.append(geometry)
@@ -272,7 +294,9 @@ def collect(depsgraph, width, height):
         coords = np.zeros((ntri,6),np.float32)
         for start,uv in uv_chunks:
             coords[start:start+len(uv)] = uv
+    history = {} if topology is None else dict(topology=topology.digest(),
+                                              view_layer=depsgraph.view_layer.name)
     return dict(cam=cam, tri=tri, uv=coords, tex=textures.packed(), mat=np.array(materials, np.float32),
                 light=np.array(lights, np.float32).reshape(-1, 16),
                 w=width, h=height, samples=settings.samples, bounces=settings.bounces,
-                seed=settings.seed, threads=settings.threads, tile=settings.tile), warnings
+                seed=settings.seed, threads=settings.threads, tile=settings.tile, **history), warnings

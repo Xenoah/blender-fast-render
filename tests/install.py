@@ -17,7 +17,7 @@ print("Installed at", astra_ultra.__file__)
 assert Path(astra_ultra.__file__).resolve().parent.parent in [
     Path(s).resolve() for s in bpy.utils.script_paths(subdir='addons')]
 assert bpy.context.scene.astra.device == 'CPU'
-assert cpu.library().astra_version() == 0x06030001
+assert cpu.library().astra_version() == 0x06030101
 assert 'FINISHED' in op.addon_disable(module=module)
 assert not hasattr(bpy.types.Scene, 'astra')
 assert 'FINISHED' in op.addon_enable(module=module)
@@ -61,15 +61,15 @@ def render(stem):
 
 assert bpy.ops.astra.probe() == {'FINISHED'}
 base = render('default')
-a.device = 'RTX'
+a.device = 'DLSS'
 assert bpy.ops.astra.probe() == {'FINISHED'}
-assert not engine.check('RTX')[0]
+assert not engine.check('DLSS')[0]
 assert not a.fallback
 try:
     status = bpy.ops.render.render()
     assert status == {'CANCELLED'}, status
 except RuntimeError as exc:
-    assert 'OptiX' in str(exc) or 'DLSS' in str(exc), str(exc)
+    assert 'DLSS' in str(exc) or 'NGX' in str(exc), str(exc)
 a.fallback = True
 assert np.array_equal(base, render('explicit-fallback'))
 a.device = 'CPU'
@@ -77,4 +77,4 @@ a.fallback = False
 scene.camera.data.type = 'ORTHO'
 scene.camera.data.ortho_scale = 7.0
 assert not np.array_equal(base, render('ortho'))
-print("PASS install, registration cycle, CPU, EXR alpha, NVIDIA rejection, explicit CPU fallback, orthographic")
+print("PASS install, registration cycle, CPU, EXR alpha, unavailable DLSS rejection, explicit CPU fallback, orthographic")
