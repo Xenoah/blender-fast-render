@@ -113,6 +113,13 @@ def report(root):
             m=full[k][tag]
             regions+=f'<div class="stat">{result[k]["name"]}<span>{m[rmse]:.4f}　{m[ssim]:.4f}</span></div>'
         regions+='</figure>'
+    # A result on the whole reduced frame can hide a much larger local error.
+    glass_a=full['fhd_astra']['glass']
+    glass_c=full['fhd_cycles']['glass']
+    region_verdict = (f"琥珀色の球の RMSE は Astra {glass_a[rmse]:.4f}、Cycles {glass_c[rmse]:.4f} でした。"
+        + ("この領域では両指標とも Cycles が参照画像に近く、全体で同等画質と判断することはできません。"
+           if glass_a[rmse]>glass_c[rmse] and glass_a[ssim]<glass_c[ssim] else
+           "全画面の画質が同等かどうかをこの領域だけから判断することはできません。"))
     gl=''
     for k in ('gl','vk'):
         j=result[k]
@@ -133,7 +140,7 @@ def report(root):
 <img src="{embed(root/'full/fhd_cycles.png')}" alt="Cycles CPU 32 spp">
 <img class="upper" src="{embed(root/'full/fhd_astra.png')}" alt="Astra CPU 32 spp">
 <div class="divider"></div><span class="left">Astra CPU</span><span class="right">Cycles CPU</span></div>
-<label>左右の境界を動かして比較できます。両方ともフル HD、32 spp、AgX 表示です。
+<label>下のスライダーで境界を動かして比較できます。両方ともフル HD、32 spp、AgX 表示です。
 <input type="range" min="0" max="100" value="52" aria-label="左側の Astra 画像の表示率" oninput="document.getElementById('cmp').style.setProperty('--split',this.value+'%')"></label>
 <h2>フル HD と 4K の実測</h2>
 <div class="scroll"><table><thead><tr><th>処理方式</th><th>出力解像度</th><th>spp</th><th>描画</th><th>最大 RSS</th><th>起動から終了</th></tr></thead><tbody>{rows}</tbody></table></div>
@@ -145,6 +152,7 @@ def report(root):
 <h2>フル HD の細部を検査</h2>
 <p>試し描きの段階で決めた 3 カ所を、同じフル HD カメラで Cycles CPU 128 spp、シード 1042 により追加描画しました。各部の参照画像の下に、32 spp での <b>RGB RMSE ↓　輝度 SSIM ↑</b> を示します。局所比較のため、全画面の画質を保証する値ではありません。</p>
 <div class="regions">{regions}</div>
+<p>{region_verdict}</p>
 <h2>反復の安定性と全画面の誤差</h2>
 <p>640 × 360、16 spp。初回から同じ Blender プロセスで 3 回繰り返し、各方式を別々に測りました。エンジンごとに初回を含む 4 枚の線形 EXR を照合した結果、{repeat}</p>
 <div class="scroll"><table><thead><tr><th>処理方式</th><th>初回 秒</th><th>反復 3 回 秒</th><th>中央値 秒</th><th>RSS MiB</th><th>RMSE ↓</th><th>SSIM ↑</th></tr></thead><tbody>{warm}</tbody></table></div>
@@ -156,7 +164,7 @@ def report(root):
 <h2>測定条件</h2>
 <p>Linux x86-64、{escape(meta['cpu'])}、4 スレッド指定。Astra 6.3.1 配布版を新規プロファイルへインストール。シーン内のメッシュは 732 個。Astra CPU は 16 × 16 タイルで既定の光源サンプリングを使用。Cycles CPU は BOX フィルター幅 1。シード 42、適応サンプリングとデノイズはオフです。</p>
 <p>誤差は 32 ビット浮動小数点のシーンリニア EXR を使用。HDR をクリップせず RGB の全成分で RMSE、Rec.709 輝度で SSIM を計算しました。SSIM は 11 × 11 ガウス窓、σ 1.5、基準値 1。点状のノイズやガラスの近似が誤差に影響します。Astra は理想屈折を用い、ガラスを影の計算では遮蔽物として扱います。</p>
-<footer>PE L A G O S　　/　　ASTRA RENDER TEST　　·　　6.3.1</footer></main></body></html>"""
+<footer>PELAGOS　　/　　ASTRA RENDER TEST　　·　　6.3.1</footer></main></body></html>"""
     (root/'report.html').write_text(html,encoding='utf8')
     for k,j in result.items():
         print(k,round(j['seconds'],3),round(j['peak_mib'],1))
