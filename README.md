@@ -1,13 +1,14 @@
 # Astra6.3 Ultra
 
-Blender の F12 レンダリング用に開発した独立型パストレーサーです。アドオンのバージョンは 6.3.0、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL 計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
+Blender の F12 レンダリング用に開発した独立型パストレーサーです。アドオンのバージョンは 6.3.1、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL、Vulkan は Rust と SPIR-V の計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
 
 ## 導入
 
-1. Blender 4.3 の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **Astra6.3-Ultra-Blender-x64.zip** を指定します。
+1. Blender 4.3 の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **Astra6.3-Ultra-6.3.1-Blender-x64.zip** を指定します。
 2. 「Astra6.3 Ultra」にチェックを入れます。レンダープロパティの「レンダーエンジン」で **Astra6.3 Ultra** を選びます。
 3. 最初は **CPU** を選び、カメラとライトを置いたシーンで F12 を押します。付属のカメラ作例は未導入時にも開けるよう、保存時のエンジンを Cycles にしています。ファイルを開いた後で切り替えてください。
 4. OpenGL を試す場合は **OpenGL → Check device** で実装名とバージョンを確認します。**Software CPU** と表示された場合はソフトウェア描画です。大きなシーンでメモリー不足になった場合は CPU を選択してください。
+5. 対応する NVIDIA GPU では **NVIDIA RTX · Vulkan**、その他の対応機器では **Vulkan · Ray Query** を選び、**Check device** で確認します。**RTX + DLSS SR · Optional** は開発用アダプターを別途用意した場合に限ります。
 
 Blender の[従来型アドオンのインストール手順](https://docs.blender.org/manual/en/4.3/editors/preferences/addons.html)に従う形式です。ネイティブコードを含みます。更新時は、実行中の Blender が古い DLL を保持しないよう、アドオンを無効にして Blender を再起動してから差し替えてください。
 
@@ -17,9 +18,11 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 | Windows 10/11 x64 | 64 ビット DLL を同梱。PE 形式、公開関数、依存 DLL を静的検査。Windows での実行は未検証 |
 | CPU | Rust、SSE2、追加の Python パッケージ不要。自動並列数または手動指定 |
 | OpenGL 4.3 以上 | Linux は EGL、Windows は WGL。Linux の Mesa llvmpipe で検証。物理 GPU は未検証 |
-| RTX / DLSS | 診断用。OptiX と DLSS は未実装。GPU やドライバーが見つかっても利用不可 |
+| Vulkan 1.2 と KHR Ray Query | BLAS と TLAS を使った描画。Linux の Mesa ソフトウェア実装で確認 |
+| NVIDIA RTX · Vulkan | Vulkan に NVIDIA RTX の機種検査を追加。物理 RTX での描画、速度は未検証 |
+| DLSS Super Resolution | 標準配布 ZIP では利用不可。個別ビルド用の NGX 接続コードを別添。公式 SDK ビルドと推論は未検証 |
 
-**Allow CPU fallback** は初期状態でオフです。使えない方式でレンダリングすると理由を表示して停止します。オンにした場合は警告後に CPU で実行します。OpenGL ドライバー自体がソフトウェア実装の場合、このスイッチにかかわらず実装名を表示して OpenGL を実行します。[OpenGL の仕様](docs/GL.md) と [NVIDIA の条件](docs/NVIDIA.md) に詳細があります。
+**Allow CPU fallback** は初期状態でオフです。使えない方式でレンダリングすると理由を表示して停止します。オンにした場合は警告後に CPU で実行します。OpenGL や汎用 Vulkan のドライバーがソフトウェア実装の場合は、実装名を表示してその方式で描画します。[OpenGL の仕様](docs/GL.md) と [NVIDIA の条件](docs/NVIDIA.md) に詳細があります。
 
 ## 設定
 
@@ -46,9 +49,9 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 ## 実装と試験
 
 - [Rust コアと再現手順](docs/BUILD.md) ／ [Windows 向けビルド](docs/WINBUILD.md)
-- [OpenGL の動作条件と回帰テスト](docs/GL.md) ／ [OptiX と DLSS の調査結果](docs/NVIDIA.md)
+- [OpenGL の動作条件と回帰テスト](docs/GL.md) ／ [Vulkan の動作条件](docs/VULKAN.md) ／ [RTX と DLSS](docs/NVIDIA.md) ／ [RTX での実測手順](docs/VK_BENCH.md)
 - 成果物のソース版にテスト一式、Git 履歴を収めた bundle を付属します。計測版の HTML はローカルで開けます。計測データには PNG、線形 EXR、各回の秒数、測定条件、回帰テストの結果が含まれます。
 
 ## ライセンス
 
-Astra のオリジナルのソースコードは **GPL-3.0-or-later** です。本文は [LICENSE](LICENSE) にあります。[Blender の拡張機能ライセンス](https://docs.blender.org/manual/en/4.2/advanced/extensions/licenses.html)を参考にしました。Rust の標準ライブラリなどの告知は配布版の `astra_ultra/licenses/` にあります。[Rust のライセンス方針](https://rust-lang.org/policies/licenses/)も参照してください。Blender 本体、NVIDIA SDK、ドライバーは配布物に含みません。Blender Foundation および NVIDIA とは独立した開発です。
+ソース版の `optional/ngx` にある独自の接続コードには MIT ライセンスを適用します。その他の Astra のオリジナルコードは **GPL-3.0-or-later** です。本文は [LICENSE](LICENSE) にあります。[Blender の拡張機能ライセンス](https://docs.blender.org/manual/en/4.2/advanced/extensions/licenses.html)を参考にしました。Rust の標準ライブラリなどの告知は配布版の `astra_ultra/licenses/` にあります。[Rust のライセンス方針](https://rust-lang.org/policies/licenses/)も参照してください。Blender 本体、NVIDIA SDK、ドライバーは配布物に含みません。Blender Foundation および NVIDIA とは独立した開発です。

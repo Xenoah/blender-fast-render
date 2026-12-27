@@ -9,4 +9,4 @@ NVIDIA ドライバーが Vulkan の交差判定をどのように実行する�
 - 標準の Astra で NVIDIA 用の CUDA / OptiX SDK は不要です。比較対象の Cycles は独自に OptiX を利用します。[OptiX の動作要件](https://developer.nvidia.com/designworks/optix/download/) ／ [OptiX SDK 契約](https://github.com/NVIDIA/optix-dev/blob/main/LICENSE.txt) ／ [CUDA EULA](https://docs.nvidia.com/cuda/eula/index.html)
 - **RTX + DLSS SR · Optional は標準 ZIP で使用できません。** 開発用の接続コードは別添ソース版の `optional/ngx` です。契約上利用できる公式 SDK、ランタイム、専用アダプターのローカルビルド、対応する実機が必要です。NVIDIA のコード、モデル、ヘッダー、リンク済みアダプターは同梱しません。[利用条件とローカルビルド](NGX.md) ／ [RTX SDKs License](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt)
 - Windows と Linux ともに NGX Vulkan の直接 API を想定します。Linux で Streamline が使えることは前提にしていません。[NGX Vulkan](https://github.com/NVIDIA/DLSS/blob/main/include/nvsdk_ngx_vk.h) ／ [Linux x86-64 用ライブラリ](https://github.com/NVIDIA/DLSS/tree/main/lib/Linux_x86_64)
-- 低解像度の HDR 色、深度、動き、ジッターを入力します。フレーム生成は行いません。SDK によるビルドと推論は未確認です。アダプターがなければ選択した時点で診断を行い、CPU 切り替えを許可した場合のみ、通常の CPU フル解像度で再描画します。
+- 低解像度の HDR 色、深度、動き、ジッターを入力します。フレーム生成は行いません。SDK によるビルドと推論は未確認です。アダプターがなければ Check device または描画時に診断を行い、CPU 切り替えを許可した場合のみ、通常の CPU フル解像度で再描画します。

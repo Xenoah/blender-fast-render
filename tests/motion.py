@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""CPU sequence test. Run from the source root with the add-on installed.
+"""Sequence test with optional --vulkan and --reference flags after the output directory. Run from the source root with the add-on installed.
 
 blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 \
     -P tests/motion.py -- ./motion
@@ -142,13 +142,14 @@ def count_spikes(exr):
     return int(np.count_nonzero((center > 1.0) & (center > 5.0 * median)))
 
 
-def run(out):
+def run(out, device="CPU", reference=False):
     if not __debug__:
         raise RuntimeError("This test requires Python assertions")
     out.mkdir(parents=True, exist_ok=True)
     (out / "motion.json").write_text('{"passed":false}\n', encoding="utf-8")
     scene, glass, metal = scene_setup()
-    report = dict(blender=bpy.app.version_string, device="CPU", threads=4, size=[W, H],
+    scene.astra.device = device
+    report = dict(blender=bpy.app.version_string, device=device, cycles_device="CPU", threads=4, size=[W, H],
                   spp=SPP, bounces=BOUNCES, seed=SEED, camera=["A", "A", "B"],
                   glass_positions=POSES, color="AgX Medium High Contrast PNG / linear RGB float32 EXR",
                   spike_rule="Interior linear Y > 1 and > 5x local 3x3 median. Includes highlights.",
@@ -204,6 +205,16 @@ def run(out):
     report["pairwise_png_mae_16spp"] = [
         float(np.abs(images["astra", i][0] - images["cycles", i][0]).mean())
         for i in range(1, 4)]
+    if reference:
+        scene.render.engine = "CYCLES"
+        scene.cycles.samples, scene.cycles.seed = 128, SEED+1000
+        report["reference"] = dict(samples=128, seed=SEED+1000, device="CYCLES CPU")
+        for frame in range(1, 4):
+            _, target = render(frame, f"reference_{frame:02}")
+            for name in ENGINES:
+                rgb = images[name, frame][1].astype(np.float64)
+                rmse = float(np.sqrt(np.mean((rgb-target)**2)))
+                report[name]["frames"][frame-1]["linear_rmse_vs_reference"] = rmse
     report["passed"] = True
     (out / "motion.json").write_text(json.dumps(report, indent=2, allow_nan=False)+"\n",
                                      encoding="utf-8")
@@ -211,4 +222,6 @@ def run(out):
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[sys.argv.index("--") + 1]).resolve())
+    args = sys.argv[sys.argv.index("--")+1:]
+    run(Path(args[0]).resolve(), "VULKAN" if "--vulkan" in args else "CPU",
+        "--reference" in args)

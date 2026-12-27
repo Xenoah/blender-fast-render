@@ -4,7 +4,7 @@ Linux x86-64 から Rust の `x86_64-pc-windows-gnu` ターゲットを使って
 
 ## 手順
 
-検証時は Rust 1.101.0、Zig 0.14.1、GNU binutils の `objdump`、Python 3 を使用しました。以下は Bash でソースルートから実行します。Rust は rustup、Zig は単体の公式配布版か PyPI の `ziglang` パッケージを使えます。初回は Zig が MinGW-w64 のライブラリをビルドするため、キャッシュ作成に数分かかることがあります。
+検証時は Rust 1.101.0、Zig 0.14.1、GNU binutils の `objdump`、Python 3 を使用しました。以下は Bash でソース ZIP のルートから実行します。Git 版では [依存ソースを事前取得](BUILD.md)してください。Rust は rustup、Zig は単体の公式配布版か PyPI の `ziglang` パッケージを使えます。初回は Zig が MinGW-w64 のライブラリをビルドするため、キャッシュ作成に数分かかることがあります。
 
 ```bash
 set -eu
@@ -14,7 +14,8 @@ rustup target add x86_64-pc-windows-gnu
 python3 -m pip install --target "$PWD/.win-tools" ziglang==0.14.1
 export ZIG="$PWD/.win-tools/ziglang/zig"
 "$ZIG" version
-chmod +x scripts/wincc
+chmod +x scripts/wincc scripts/x86_64-w64-mingw32-dlltool
+export PATH="$PWD/scripts:$PATH"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$PWD/scripts/wincc"
 cargo build --locked --offline --manifest-path native/Cargo.toml --release --target x86_64-pc-windows-gnu
 dll=native/target/x86_64-pc-windows-gnu/release/astra.dll
@@ -30,6 +31,6 @@ scripts/wincc --notices astra_ultra/licenses
 
 `scripts/wincc` はこのプロジェクトの `cdylib` 専用です。Rust の関数公開定義を Zig に渡し、MinGW-w64 の CRT と LLVM libunwind を使います。Rust の要求する `synchronization` は Zig 同梱の `api-ms-win-core-synch-l1-2-0` インポートライブラリに対応付けます。Windows のシステム機能に対する依存です。[Microsoft の同期 API](https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitonaddress) ／ [Universal CRT の配布仕様](https://learn.microsoft.com/en-us/cpp/windows/universal-crt-deployment?view=msvc-170)
 
-`--verify` は PE x86-64 DLL の形式と ASLR・NX、`astra_version`・`astra_bvh`・`astra_render` の公開、直接インポートする DLL 名を検査します。Windows システム DLL と既知の API セット以外が現れたらビルドを再確認してください。これは静的検査です。実際のロード、Blender による描画、ドライバー動作の確認には Windows 環境が必要です。
+`--verify` は PE x86-64 DLL の形式と ASLR・NX、`astra_version`・`astra_bvh`・`astra_render`・`astra_vk_probe`・`astra_vk_render` の公開、直接インポートする DLL 名を検査します。Windows システム DLL と既知の API セット以外が現れたらビルドを再確認してください。これは静的検査です。実際のロード、Blender による描画、ドライバー動作の確認には Windows 環境が必要です。
 
 `--notices` は使用した Rust 標準ライブラリの著作権一覧・ライセンス、Zig、MinGW-w64 のランタイムと個別の例外、musl、LLVM libunwind のライセンス資料を導入済みのツールチェーンから収集します。[MinGW-w64 の配布条件](https://github.com/ziglang/zig/blob/0.14.1/lib/libc/mingw/COPYING) ／ [LLVM libunwind のライセンス](https://github.com/ziglang/zig/blob/0.14.1/lib/libunwind/LICENSE.TXT)
