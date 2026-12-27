@@ -132,3 +132,156 @@ pub fn build(tri: &[[f32; 24]]) -> (Vec<Node>, Vec<u32>) {
     }
     (nodes, p.iter().map(|v| v.index).collect())
 }
+
+// Geometry used on every ray is stored in leaf order. Normals and material
+// stay in the original table and are fetched only for the winning triangle.
+pub struct Mesh<'a> {
+    nodes: Vec<Node>,
+    compact: Vec<Tri>,
+    pub raw: &'a [[f32; 24]],
+}
+struct Tri {
+    a: V,
+    e1: V,
+    e2: V,
+    index: u32,
+}
+#[derive(Clone, Copy)]
+pub struct Hit {
+    pub index: usize,
+    pub t: f32,
+    pub u: f32,
+    pub v: f32,
+}
+pub struct Ray {
+    pub o: V,
+    pub d: V,
+    inv: V,
+}
+impl Ray {
+    pub fn new(o: V, d: V) -> Self {
+        fn inv(x: f32) -> f32 {
+            if x.abs() < 1e-20 {
+                1e20f32.copysign(x)
+            } else {
+                1. / x
+            }
+        }
+        Self {
+            o,
+            d,
+            inv: V(inv(d.0), inv(d.1), inv(d.2)),
+        }
+    }
+    #[inline(always)]
+    fn entry(&self, node: &Node, min_t: f32, max_t: f32) -> f32 {
+        let a = (node.lo - self.o) * self.inv;
+        let b = (node.hi - self.o) * self.inv;
+        let lo = a.low(b);
+        let hi = a.high(b);
+        let t = max(lo.max(), min_t);
+        let exit = min(-(-hi).max(), max_t);
+        if t <= exit {
+            t
+        } else {
+            f32::INFINITY
+        }
+    }
+}
+impl<'a> Mesh<'a> {
+    pub fn new(raw: &'a [[f32; 24]]) -> Self {
+        let (nodes, order) = build(raw);
+        let compact = order
+            .into_iter()
+            .map(|index| {
+                let r = &raw[index as usize];
+                let a = V::of(r);
+                Tri {
+                    a,
+                    e1: V::of(&r[3..]) - a,
+                    e2: V::of(&r[6..]) - a,
+                    index,
+                }
+            })
+            .collect();
+        Self {
+            nodes,
+            compact,
+            raw,
+        }
+    }
+    pub fn trace<const ANY: bool>(&self, ray: &Ray, t_min: f32, mut t_max: f32) -> Option<Hit> {
+        let root = self.nodes.first()?;
+        if ray.entry(root, t_min, t_max) >= t_max {
+            return None;
+        }
+        let mut found = None;
+        let mut stack = [(0usize, 0f32); 50];
+        let mut n = 0;
+        let mut id = 0;
+        'visit: loop {
+            let node = &self.nodes[id];
+            if node.right < 0 {
+                let start = node.left as usize;
+                for tri in &self.compact[start..start + (-node.right) as usize] {
+                    let p = ray.d.cross(tri.e2);
+                    let det = tri.e1.dot(p);
+                    if det.abs() < 1e-16 {
+                        continue;
+                    }
+                    let inv = 1. / det;
+                    let s = ray.o - tri.a;
+                    let u = s.dot(p) * inv;
+                    if !(0.0..=1.0).contains(&u) {
+                        continue;
+                    }
+                    let q = s.cross(tri.e1);
+                    let v = ray.d.dot(q) * inv;
+                    if v < 0. || u + v > 1. {
+                        continue;
+                    }
+                    let t = tri.e2.dot(q) * inv;
+                    if t > t_min && t < t_max {
+                        found = Some(Hit {
+                            index: tri.index as usize,
+                            t,
+                            u,
+                            v,
+                        });
+                        if ANY {
+                            return found;
+                        }
+                        t_max = t;
+                    }
+                }
+            } else {
+                let a = node.left as usize;
+                let b = node.right as usize;
+                let ta = ray.entry(&self.nodes[a], t_min, t_max);
+                let tb = ray.entry(&self.nodes[b], t_min, t_max);
+                let (near, far, tn, tf) = if ta < tb {
+                    (a, b, ta, tb)
+                } else {
+                    (b, a, tb, ta)
+                };
+                if tn < t_max {
+                    if tf < t_max {
+                        stack[n] = (far, tf);
+                        n += 1;
+                    }
+                    id = near;
+                    continue;
+                }
+            }
+            while n > 0 {
+                n -= 1;
+                let (next, t) = stack[n];
+                if t < t_max {
+                    id = next;
+                    continue 'visit;
+                }
+            }
+            return found;
+        }
+    }
+}

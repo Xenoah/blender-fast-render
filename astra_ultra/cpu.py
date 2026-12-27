@@ -44,3 +44,42 @@ def gl_bvh(tri):
             raise RuntimeError("BVH build failed")
         nodes = nodes[:size]
     return nodes, order
+
+
+_CALLBACK = C.CFUNCTYPE(C.c_int, C.c_float)
+
+
+def render(data, progress):
+    lib = library()
+    w, h = data['w'], data['h']
+    tri, mat, light = [_rows(data[k], n) for k, n in [('tri', 24), ('mat', 12), ('light', 16)]]
+    cam = _rows(np.reshape(data['cam'], (1, 24)), 24)
+    fields = [w, h, data['samples'], data['bounces'], data['tile'], data['threads'],
+              data['seed'], len(tri), len(mat), len(light)]
+    if any(not 0 <= int(v) <= 0xffffffff for v in fields) or not 0 < w*h <= 268435456:
+        raise ValueError("Invalid scene dimensions or render settings")
+    config = np.asarray(fields, dtype=np.uint32)
+    output = np.empty((h, w, 4), dtype=np.float32)
+    fn = lib.astra_render
+    fn.argtypes = [C.c_void_p] * 6 + [_CALLBACK]
+    fn.restype = C.c_int
+    errors = []
+
+    @_CALLBACK
+    def check(value):
+        try:
+            return int(bool(progress(value)))
+        except BaseException as exc:
+            errors.append(exc)
+            return 1
+
+    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, output)), check)
+    if errors:
+        raise errors[0]
+    if status == 1:
+        raise InterruptedError('Astra CPU render cancelled')
+    if status:
+        raise RuntimeError(f'Astra CPU error {status}')
+    if not np.isfinite(output).all():
+        raise FloatingPointError('Astra returned invalid pixel values')
+    return output

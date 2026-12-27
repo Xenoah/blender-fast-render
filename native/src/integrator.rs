@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use crate::{
+    bvh::{Mesh, Ray},
+    math::*,
+    sampling::*,
+};
+use std::f32::consts::FRAC_1_PI as INV_PI;
+const FAR: f32 = 1e30;
+const EPS: f32 = 1e-7;
+fn power(a: f32, b: f32) -> f32 {
+    let r = b / a;
+    1. / (1. + r * r)
+}
+fn fresnel(c: f32, f0: V) -> V {
+    f0 + (V::ONE - f0) * (1. - c.clamp(0., 1.)).powi(5)
+}
+
+pub struct Material {
+    base: V,
+    emit: V,
+    alpha: f32,
+    trans: f32,
+    ior: f32,
+    f0: V,
+    diff: V,
+    p_spec: f32,
+}
+impl Material {
+    pub fn new(m: &[f32; 12]) -> Self {
+        let base = V::of(m).high(V::ZERO).low(V::ONE);
+        let metal = m[3].clamp(0., 1.);
+        let ior = m[8].clamp(1., 4.);
+        let trans = m[9].clamp(0., 1.) * (1. - metal);
+        let r = ((ior - 1.) / (ior + 1.)).powi(2);
+        let f0 = V::ONE * (r * (1. - metal)) + base * metal;
+        let diff = base * ((1. - metal) * (1. - r) * INV_PI);
+        let p_spec = if diff.max() == 0. {
+            1.
+        } else {
+            (f0.lum() / (f0.lum() + diff.lum() * std::f32::consts::PI)).clamp(0.1, 0.94)
+        };
+        Self {
+            base,
+            emit: V::of(&m[4..]),
+            alpha: m[7].clamp(0.07, 1.).powi(2),
+            trans,
+            ior,
+            f0,
+            diff,
+            p_spec,
+        }
+    }
+}
+pub struct Light {
+    pos: V,
+    kind: u32,
+    color: V,
+    u: V,
+    v: V,
+    n: V,
+    area: f32,
+    ud: V,
+    vd: V,
+}
+impl Light {
+    pub fn new(l: &[f32; 16]) -> Self {
+        let u = V::of(&l[8..]);
+        let v = V::of(&l[12..]);
+        let normal = u.cross(v);
+        let area = normal.length();
+        let n = normal.unit();
+        let ia = 1. / area.max(EPS);
+        Self {
+            pos: V::of(l),
+            kind: l[3] as u32,
+            color: V::of(&l[4..]),
+            u,
+            v,
+            n,
+            area,
+            ud: v.cross(n) * ia,
+            vd: n.cross(u) * ia,
+        }
+    }
+    fn sample(&self, p: V, stream: &mut Stream) -> (V, f32, f32, V) {
+        if self.kind == 1 {
+            return (self.pos, FAR, 0., self.color);
+        }
+        let mut delta = self.pos - p;
+        if self.kind == 2 {
+            let (u, v) = stream.pair();
+            delta = delta + self.u * (u - 0.5) + self.v * (v - 0.5);
+        }
+        let d2 = delta.dot(delta).max(EPS);
+        let t = d2.sqrt();
+        let wi = delta * (1. / t);
+        if self.kind == 0 {
+            return (wi, t, 0., self.color * (1. / d2));
+        }
+        let factor = self.area * self.n.dot(wi).max(0.) / d2;
+        (wi, t, 1. / factor, self.color * factor)
+    }
+    fn intersect(&self, ray: &Ray, tmax: f32, pdf: f32) -> V {
+        let c = self.n.dot(ray.d);
+        if c <= EPS {
+            return V::ZERO;
+        }
+        let t = (self.pos - ray.o).dot(self.n) / c;
+        if t <= 0. || t >= tmax {
+            return V::ZERO;
+        }
+        let d = ray.o + ray.d * t - self.pos;
+        if d.dot(self.ud).abs() > 0.5 || d.dot(self.vd).abs() > 0.5 {
+            return V::ZERO;
+        }
+        self.color * power(pdf, t * t / (self.area * c))
+    }
+}
+struct Surface<'a> {
+    m: &'a Material,
+    n: V,
+    wo: V,
+    cos: f32,
+    g1: f32,
+}
+impl<'a> Surface<'a> {
+    fn new(m: &'a Material, n: V, wo: V) -> Self {
+        let cos = n.dot(wo).max(EPS);
+        let g1 = 2. / (cos + (cos * cos * (1. - m.alpha * m.alpha) + m.alpha * m.alpha).sqrt());
+        Self { m, n, wo, cos, g1 }
+    }
+    // BRDF times cosine and the matching solid angle density. The half vector
+    // distribution is GGX conditioned on visibility from the outgoing direction.
+    #[inline]
+    fn eval(&self, wi: V) -> (V, f32) {
+        let c = self.n.dot(wi);
+        if c <= 0. {
+            return (V::ZERO, 0.);
+        }
+        let m = self.m;
+        let h = (self.wo + wi).unit();
+        let nh = self.n.dot(h).clamp(0., 1.);
+        let a2 = m.alpha * m.alpha;
+        let denom = nh * nh * (a2 - 1.) + 1.;
+        let p = a2 * INV_PI / (denom * denom) * 0.25 * self.g1;
+        let g2 = 2. * c / (c + (c * c * (1. - a2) + a2).sqrt());
+        let f = fresnel(self.wo.dot(h), m.f0);
+        (
+            (m.diff * c + f * (p * g2)) * (1. - m.trans),
+            (p * m.p_spec + c * INV_PI * (1. - m.p_spec)) * (1. - m.trans),
+        )
+    }
+    fn bounce(&self, front: bool, s: &mut Stream) -> Option<(V, V, f32)> {
+        let m = self.m;
+        if m.trans > 0. && s.scalar() < m.trans {
+            let eta = if front { 1. / m.ior } else { m.ior };
+            let k = 1. - eta * eta * (1. - self.cos * self.cos);
+            let f0 = ((1. - eta) / (1. + eta)).powi(2);
+            if k <= 0. || s.scalar() < f0 + (1. - f0) * (1. - self.cos).powi(5) {
+                return Some((self.n * (2. * self.cos) - self.wo, V::ONE, FAR));
+            }
+            return Some((
+                self.n * (eta * self.cos - k.sqrt()) - self.wo * eta,
+                m.base * (eta * eta),
+                FAR,
+            ));
+        }
+        let frame = Frame::new(self.n);
+        let wi = if s.scalar() < m.p_spec {
+            // Sample the projected visible normal disk of the stretched microsurface.
+            let v = frame.local(self.wo);
+            let vh = V(m.alpha * v.0, m.alpha * v.1, v.2).unit();
+            let t1 = if vh.2 < 0.999999 {
+                V(-vh.1, vh.0, 0.).unit()
+            } else {
+                V(1., 0., 0.)
+            };
+            let t2 = vh.cross(t1);
+            let V(x, y, _) = disk(s.pair());
+            let f = 0.5 * (1. + vh.2);
+            let y = (1. - f) * (1. - x * x).max(0.).sqrt() + f * y;
+            let nh = t1 * x + t2 * y + vh * (1. - x * x - y * y).max(0.).sqrt();
+            let h = frame.world(V(nh.0 * m.alpha, nh.1 * m.alpha, nh.2.max(0.)).unit());
+            h * (2. * h.dot(self.wo)) - self.wo
+        } else {
+            frame.world(disk(s.pair()))
+        };
+        let (brdf, pdf) = self.eval(wi);
+        if pdf < EPS {
+            return None;
+        }
+        Some((wi, brdf * (1. / pdf), pdf))
+    }
+}
+
+pub struct Scene<'a> {
+    pub mesh: Mesh<'a>,
+    pub mats: Vec<Material>,
+    pub lights: Vec<Light>,
+    pub cam: &'a [f32; 24],
+    pub bounces: u32,
+}
+impl Scene<'_> {
+    pub fn sample(&self, x: usize, y: usize, mut stream: Stream) -> (V, f32) {
+        let c = self.cam;
+        let origin = V::of(c);
+        let forward = V::of(&c[20..]);
+        let (dx, dy) = stream.pair();
+        let corner =
+            V::of(&c[4..]) + V::of(&c[8..]) * (x as f32 + dx) + V::of(&c[12..]) * (y as f32 + dy);
+        let mut ray = if c[3] != 0. {
+            Ray::new(origin + corner, forward)
+        } else {
+            Ray::new(origin, corner.unit())
+        };
+        let scale = 1. / ray.d.dot(forward).max(EPS);
+        let mut min_t = c[7] * scale;
+        let mut max_t = c[11] * scale;
+        let mut throughput = V::ONE;
+        let mut sum = V::ZERO;
+        let mut prev_pdf = 0.;
+        for depth in 0..=self.bounces {
+            let hit = self.mesh.trace::<false>(&ray, min_t, max_t);
+            if depth > 0 {
+                let end = hit.map_or(FAR, |h| h.t);
+                for light in &self.lights {
+                    if light.kind == 2 {
+                        sum = sum + throughput * light.intersect(&ray, end, prev_pdf);
+                    }
+                }
+            }
+            let Some(h) = hit else {
+                if depth == 0 && c[15] != 0. {
+                    return (V::ZERO, 0.);
+                }
+                sum = sum + throughput * V::of(&c[16..]);
+                break;
+            };
+            let tri = &self.mesh.raw[h.index];
+            let m = &self.mats[tri[18] as usize];
+            let p = ray.o + ray.d * h.t;
+            let a = V::of(tri);
+            let g = (V::of(&tri[3..]) - a).cross(V::of(&tri[6..]) - a).unit();
+            let front = ray.d.dot(g) < 0.;
+            let geom = if front { g } else { -g };
+            let mut n = (V::of(&tri[9..]) * (1. - h.u - h.v)
+                + V::of(&tri[12..]) * h.u
+                + V::of(&tri[15..]) * h.v)
+                .unit();
+            if n.dot(geom) < 0. {
+                n = -n
+            }
+            if n.dot(ray.d) > -1e-5 {
+                n = geom
+            }
+            let surf = Surface::new(m, n, -ray.d);
+            let offset = geom * (3e-6 * (1. + p.abs().max()));
+            let mut local = m.emit;
+            if m.trans < 1. {
+                for light in &self.lights {
+                    let (wi, dist, pdf, radiance) = light.sample(p, &mut stream);
+                    if wi.dot(geom) <= 0. || wi.dot(n) <= 0. || radiance.max() <= 0. {
+                        continue;
+                    }
+                    if self
+                        .mesh
+                        .trace::<true>(&Ray::new(p + offset, wi), 0., dist)
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    let (bsdf, p) = surf.eval(wi);
+                    let w = if pdf > 0. && depth < self.bounces {
+                        power(pdf, p)
+                    } else {
+                        1.
+                    };
+                    local = local + bsdf * radiance * w;
+                }
+            }
+            sum = sum + throughput * local;
+            if depth == self.bounces {
+                break;
+            }
+            let Some((wi, weight, pdf)) = surf.bounce(front, &mut stream) else {
+                break;
+            };
+            if wi.dot(geom) <= 0. && m.trans == 0. {
+                break;
+            }
+            throughput = throughput * weight;
+            if throughput.max() < 1e-6 {
+                break;
+            }
+            if depth >= 2 {
+                let keep = throughput.max().clamp(0.1, 0.97);
+                if stream.scalar() > keep {
+                    break;
+                }
+                throughput = throughput * (1. / keep);
+            }
+            let start = if wi.dot(geom) > 0. {
+                p + offset
+            } else {
+                p - offset
+            };
+            ray = Ray::new(start, wi);
+            prev_pdf = pdf;
+            min_t = 0.;
+            max_t = FAR;
+        }
+        (sum, 1.)
+    }
+}
