@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Flatten the evaluated Blender dependency graph into the Rust/GL wire layout."""
 import math
-from mathutils import Vector
+from mathutils import Euler, Vector
 import numpy as np
 
 
@@ -11,7 +11,11 @@ def _shader(datablock, output):
     tree = datablock.node_tree
     active = next((n for n in tree.nodes if n.type == output and n.is_active_output), None)
     if active and active.inputs['Surface'].is_linked:
-        return active.inputs['Surface'].links[0].from_node
+        try:
+            socket=_source(active.inputs['Surface'])
+            return socket.node if socket else None
+        except ValueError:
+            return None
     return None
 
 
@@ -20,6 +24,7 @@ class _Textures:
     def __init__(self):
         self.cache = {}
         self.parts = []
+        self.stored = {}
         self.count = 0
 
     def read(self, image):
@@ -47,8 +52,20 @@ class _Textures:
             for i in range(0,n,262144):
                 rgb = rgba[i:i+262144,:3]
                 rgb[:] = np.where(rgb <= .04045, rgb/12.92, ((rgb+.055)/1.055)**2.4)
+        self.cache[image] = (rgba,w,h)
+        return self.cache[image]
+
+    def add(self,key,rgba,w,h):
+        if key is not None and key in self.stored:
+            return self.stored[key]
+        n=w*h
+        if self.count+n>16777216:
+            raise ValueError('Scene exceeds the 16,777,216 texel limit')
+        if not np.isfinite(rgba).all():
+            raise ValueError('Invalid color data')
         descriptor = (self.count,w,h)
-        self.cache[image] = descriptor
+        if key is not None:
+            self.stored[key]=descriptor
         self.parts.append(rgba)
         self.count += n
         return descriptor
@@ -59,65 +76,270 @@ class _Textures:
         return self.parts[0] if len(self.parts)==1 else np.concatenate(self.parts)
 
 
-def _base_map(socket, textures, uv_name, warnings):
-    link = socket.links[0]
-    node = link.from_node
-    if node.type != 'TEX_IMAGE' or link.from_socket.name != 'Color':
-        raise ValueError('Base Color requires a direct Image Texture Color link')
-    if not uv_name:
+def _base_map(node,context):
+    if not context.uv_name:
         raise ValueError('Missing render UV map')
     if node.projection != 'FLAT' or node.extension != 'REPEAT':
         raise ValueError('Image textures require Flat projection and Repeat extension')
     if node.interpolation != 'Linear':
-        warnings.add('Image textures use bilinear filtering')
-    vector = node.inputs['Vector']
-    if vector.is_linked:
-        source = vector.links[0]
-        mapping = source.from_node
-        if mapping.type not in {'UVMAP','TEX_COORD'} or source.from_socket.name != 'UV':
-            raise ValueError('Image Texture requires the active render UV map')
-        if getattr(mapping,'from_instancer',False) or getattr(mapping,'uv_map','') not in ('',uv_name):
-            raise ValueError('Only the active render UV map is supported')
-    return textures.read(node.image)
+        context.warnings.add('Image textures use bilinear filtering')
+    uv_name=context.uv_name
+    source=_source(node.inputs['Vector'])
+    mapping=None
+    if source and source.node.type=='MAPPING':
+        mapping=source.node
+        if mapping.vector_type!='POINT' or any(i.is_linked for i in mapping.inputs[1:]):
+            raise ValueError('Image Mapping requires constant Point settings')
+        source=_source(mapping.inputs['Vector'])
+        if not source:
+            raise ValueError('Image Mapping requires UV input')
+    if source:
+        uv=source.node
+        if (uv.type not in {'UVMAP','TEX_COORD'} or source.name!='UV'
+                or getattr(uv,'from_instancer',False)):
+            raise ValueError('Image Texture requires a UV map')
+        uv_name=getattr(uv,'uv_map','') or uv_name
+    if mapping or uv_name!=context.uv_name:
+        context.dynamic=True
+        layer=context.mesh.uv_layers.get(uv_name)
+        if not layer:
+            raise ValueError(f'Missing UV map {uv_name!r}')
+        local=context.cache.read(context.mesh,context.obj.type!='MESH')
+        if local is None:
+            raise ValueError('No UV triangles')
+        tc=_get(layer.uv,'vector',2)
+        if mapping:
+            loc,rot,scale=(i.default_value for i in mapping.inputs[1:4])
+            matrix=np.array(Euler(rot).to_matrix(),np.float32)[:2,:2]
+            tc=(tc*np.asarray(scale[:2],np.float32))@matrix.T+np.asarray(loc[:2],np.float32)
+        if not np.isfinite(tc).all():
+            raise ValueError('Non-finite mapped UV coordinates')
+        context.attr_uv=tc[local[2]]
+    return context.textures.read(node.image)
 
 
-def _material(mat, warnings, textures=None, uv_name=None):
+def _source(socket):
+    """Follow reroutes and muted pass-through links with a finite depth limit."""
+    for _ in range(32):
+        if not socket.is_linked:
+            return None
+        link=socket.links[0]
+        if not link.is_valid or link.is_muted:
+            return None
+        n=link.from_node
+        if n.type=='REROUTE':
+            socket=n.inputs[0]
+        elif n.mute:
+            wire=next((w for w in n.internal_links if w.to_socket==link.from_socket),None)
+            if not wire:
+                raise ValueError('Unsupported muted shader node')
+            socket=wire.from_socket
+        else:
+            return link.from_socket
+    raise ValueError('Node reroute depth limit')
+
+
+class _ColorInputs:
+    """Evaluate supported constant, per-object, UV image and mesh color links.
+
+    An affine 2x2 tile represents the three corner colors exactly under
+    bilinear interpolation, so all backends share the same color attribute path.
+    """
+    def __init__(self, warnings, textures=None, uv_name=None, obj=None, mesh=None, cache=None):
+        self.warnings=warnings
+        self.textures=textures
+        self.uv_name=uv_name
+        self.obj=obj
+        self.mesh=mesh
+        self.cache=cache
+        self.dynamic=False
+        self.image=None
+        self.attribute=None
+        self.attr_uv=None
+        self.budget=100
+
+    def linked(self,socket):
+        self.budget-=1
+        if self.budget<0:
+            raise ValueError('Color graph evaluation limit')
+        return _source(socket)
+
+    def scalar(self,socket):
+        output=self.linked(socket)
+        if output is None:
+            return socket.default_value
+        node=output.node
+        if node.type=='VALUE':
+            return output.default_value
+        if node.type=='OBJECT_INFO' and output.name=='Alpha' and self.obj is not None:
+            self.dynamic=True
+            return self.obj.color[3]
+        raise ValueError(f'Unsupported {node.type} → {socket.name}')
+
+    def color(self,socket,spatial=False):
+        output=self.linked(socket)
+        if output is None:
+            return np.array(socket.default_value[:3],np.float32)
+        n=output.node
+        kind=n.type
+        if kind=='RGB':
+            return np.array(output.default_value[:3],np.float32)
+        if kind=='VALUE':
+            return np.full(3,output.default_value,np.float32)
+        if kind=='OBJECT_INFO' and output.name=='Color' and self.obj is not None:
+            self.dynamic=True
+            return np.array(self.obj.color[:3],np.float32)
+        if kind=='VALTORGB' and output.name=='Color':
+            x=self.scalar(n.inputs['Fac'])
+            return np.array(n.color_ramp.evaluate(x)[:3],np.float32)
+        if kind=='TEX_IMAGE' and output.name=='Color' and spatial:
+            if self.attribute or self.image is not None:
+                raise ValueError('Only one spatial color source per material is supported')
+            pixels,_,_=_base_map(n,self)
+            self.image=n.image
+            return pixels[:,:3]
+        if kind in {'VERTEX_COLOR','ATTRIBUTE'} and output.name=='Color' and spatial:
+            self.dynamic=True
+            if kind=='ATTRIBUTE' and n.attribute_type!='GEOMETRY':
+                raise ValueError('Color attributes require geometry data')
+            name=n.layer_name if kind=='VERTEX_COLOR' else n.attribute_name
+            attrs=self.mesh.color_attributes
+            attr=attrs.get(name) if name else attrs.get(attrs.default_color_name)
+            if not attr or attr.domain not in {'POINT','CORNER'}:
+                raise ValueError(f'Missing point or corner color attribute {name!r}')
+            if self.image or (self.attribute and self.attribute!=attr):
+                raise ValueError('Only one spatial color source per material is supported')
+            self.attribute=attr
+            return _get(attr.data,'color',4)[:,:3]
+        if kind in {'MIX','MIX_RGB'} and output.type=='RGBA':
+            if kind=='MIX':
+                if n.data_type!='RGBA':
+                    raise ValueError('Mix requires Color data type')
+                fac,a,b=n.inputs[0],n.inputs[6],n.inputs[7]
+            else:
+                fac,a,b=n.inputs[:3]
+            f=self.scalar(fac)
+            if kind=='MIX_RGB' or n.clamp_factor:
+                f=max(0.,min(1.,f))
+            if f==1. and n.blend_type=='MIX':
+                return self.color(b,spatial)
+            x=self.color(a,spatial)
+            if not f:
+                return x
+            y=self.color(b,spatial)
+            blend=n.blend_type
+            if blend=='MULTIPLY':
+                y=x*y
+            elif blend=='ADD':
+                y=x+y
+            elif blend=='SUBTRACT':
+                y=x-y
+            elif blend=='SCREEN':
+                y=1.-(1.-x)*(1.-y)
+            elif blend!='MIX':
+                raise ValueError(f'Unsupported color blend {blend}')
+            result=(1.-f)*x+f*y
+            return np.clip(result,0.,1.) if (n.use_clamp if kind=='MIX_RGB' else n.clamp_result) else result
+        if kind=='INVERT':
+            f=self.scalar(n.inputs['Fac'])
+            x=self.color(n.inputs['Color'],spatial)
+            return f+(1.-2.*f)*x
+        raise ValueError(f'Unsupported {kind} → {socket.name}')
+
+    def base(self,socket):
+        rgb=self.color(socket,True)
+        if rgb.ndim==1:
+            return rgb,0,0
+        if self.image is not None:
+            w,h=self.image.size
+            rgba,_,_=self.textures.read(self.image)
+            if np.shares_memory(rgb,rgba):
+                key=self.image
+            else:
+                key=None
+                rgba=rgba.copy()
+                rgba[:,:3]=rgb
+        else:
+            # Each triangle owns one 2x2 patch. A missing mixed term makes
+            # bilinear texture lookup reduce to affine barycentric weights.
+            local=self.cache.read(self.mesh, self.obj.type!='MESH')
+            if local is None:
+                raise ValueError('No color triangles')
+            ids=local[1] if self.attribute.domain=='POINT' else local[2]
+            count=len(ids)
+            cols=min(1024,count)
+            rows=(count+cols-1)//cols
+            w,h=2*cols,2*rows
+            if w*h+self.textures.count>16777216:
+                raise ValueError('Color attributes exceed the texture atlas limit')
+            if not len(rgb):
+                raise ValueError('Color attribute has no data')
+            rgba=np.ones((h,w,4),np.float32)
+            idx=np.arange(count,dtype=np.int32)
+            x,y=2*(idx%cols),2*(idx//cols)
+            a,b,c=(rgb[ids[:,j]] for j in range(3))
+            rgba[y,x,:3]=a
+            rgba[y,x+1,:3]=b
+            rgba[y+1,x,:3]=c
+            rgba[y+1,x+1,:3]=b+c-a
+            rgba=rgba.reshape(-1,4)
+            key=None
+        offset,w,h=self.textures.add(key,rgba,w,h)
+        if self.attribute:
+            tc=np.empty((count,3,2),np.float32)
+            tc[:,:,0]=(x[:,None].astype(np.float32)+np.array([.5,1.5,.5],np.float32))/w
+            tc[:,:,1]=(y[:,None].astype(np.float32)+np.array([.5,.5,1.5],np.float32))/h
+            self.attr_uv=tc
+        return (offset,0.,0.),w,h
+
+
+def _material(mat, warnings, colors=None, source='MATERIAL'):
     width = height = 0
     base, metallic, rough = (0.8,) * 3, 0., .5
     emission, ior, transmission = (0.,) * 3, 1.5, 0.
     if mat:
         base, metallic, rough = mat.diffuse_color[:3], mat.metallic, mat.roughness
         node = _shader(mat, 'OUTPUT_MATERIAL')
-        if node:
-            if any(socket.is_linked and not (node.type == 'BSDF_PRINCIPLED'
-                                                and socket.name == 'Base Color')
-                   for socket in node.inputs):
-                warnings.add('Linked shader parameters use constant socket defaults')
-            def value(key):
-                return node.inputs[key].default_value
-            if node.type == 'BSDF_PRINCIPLED':
-                base = value('Base Color')[:3]
-                color = node.inputs['Base Color']
-                if color.is_linked:
-                    try:
-                        offset,width,height = _base_map(color,textures,uv_name,warnings)
-                        base = (offset,0.,0.)
-                    except (RuntimeError,ValueError,TypeError) as exc:
+        if node and source=='MATERIAL':
+            def value(key, color=False):
+                socket=node.inputs[key]
+                try:
+                    return colors.color(socket) if color else colors.scalar(socket)
+                except (ValueError,TypeError,RuntimeError) as exc:
+                    warnings.add(f'{exc}. Using default {key}')
+                    return socket.default_value[:3] if color else socket.default_value
+            if node.type in {'BSDF_PRINCIPLED','BSDF_DIFFUSE','BSDF_GLASS'}:
+                socket=node.inputs['Base Color' if node.type=='BSDF_PRINCIPLED' else 'Color']
+                try:
+                    base,width,height=colors.base(socket)
+                except (RuntimeError,ValueError,TypeError) as exc:
+                    base=socket.default_value[:3]
+                    # A user-chosen viewport color is more informative than a
+                    # neutral fallback on a link we couldn't evaluate.
+                    if max(base)-min(base)<1e-6 and max(mat.diffuse_color[:3])-min(mat.diffuse_color[:3])>1e-6:
+                        base=mat.diffuse_color[:3]
+                        warnings.add(f'{exc}. Using viewport material color')
+                    else:
                         warnings.add(f'{exc}. Using constant Base Color')
+            if node.type == 'BSDF_PRINCIPLED':
                 metallic, rough, ior = value('Metallic'), value('Roughness'), value('IOR')
                 transmission = value('Transmission Weight')
-                emission = np.array(value('Emission Color')[:3]) * value('Emission Strength')
+                emission = np.asarray(value('Emission Color',True),np.float64) * value('Emission Strength')
                 if value('Alpha') != 1.:
                     warnings.add('Material alpha treated as opaque')
+                supported={'Base Color','Metallic','Roughness','IOR','Transmission Weight','Emission Color','Emission Strength','Alpha'}
+                if any(socket.is_linked and socket.name not in supported for socket in node.inputs):
+                    warnings.add('Additional linked BSDF inputs ignored')
             elif node.type in {'BSDF_DIFFUSE', 'BSDF_GLASS', 'EMISSION'}:
-                base = value('Color')[:3]
                 metallic, ior = 0., 1.
                 if node.type == 'EMISSION':
-                    emission, base = np.array(base) * value('Strength'), (0.,) * 3
+                    emission, base = np.asarray(value('Color',True),np.float64) * value('Strength'), (0.,) * 3
                 elif node.type == 'BSDF_GLASS':
                     ior, transmission = value('IOR'), 1.
             else:
                 warnings.add(f'{node.type} uses viewport material values')
+    if source=='OBJECT':
+        base=colors.obj.color[:3]
     return (*base, metallic, *emission, rough, ior, transmission, width, height)
 
 
@@ -126,8 +348,11 @@ def _world(world, warnings):
         return (0., 0., 0.)
     bg = _shader(world, 'OUTPUT_WORLD')
     if bg and bg.type == 'BACKGROUND':
-        if any(inp.is_linked for inp in bg.inputs):
-            warnings.add('Linked world settings use constant defaults')
+        inputs=_ColorInputs(warnings)
+        try:
+            return np.asarray(inputs.color(bg.inputs['Color']),np.float64)*inputs.scalar(bg.inputs['Strength'])
+        except (ValueError,RuntimeError,TypeError) as exc:
+            warnings.add(f'{exc}. Using constant world defaults')
         return np.array(bg.inputs['Color'].default_value[:3]) * bg.inputs['Strength'].default_value
     if bg:
         warnings.add('World uses constant viewport color')
@@ -300,6 +525,7 @@ def collect(depsgraph, width, height):
         topology = hashlib.blake2b(digest_size=24)
     warnings = set()
     cam = _camera(scene, width, height, warnings)
+    source=getattr(settings,'color_source','MATERIAL')
     materials = [_material(None, warnings)]
     indices = {}
     textures = _Textures()
@@ -325,17 +551,28 @@ def collect(depsgraph, width, height):
                 uv_name = layer.name if layer else None
                 slots = []
                 textured = False
-                for entry in obj.material_slots:
-                    m = entry.material
-                    if not m:
+                attr_coords=[]
+                assigned=[entry.material for entry in obj.material_slots]
+                if not assigned and source=='OBJECT':
+                    assigned=[None]
+                for m in assigned:
+                    if not m and source!='OBJECT':
                         slots.append(0)
                         continue
-                    key = (m,uv_name)
-                    if key not in indices:
-                        indices[key] = len(materials)
-                        materials.append(_material(m,warnings,textures,uv_name))
-                    index = indices[key]
-                    textured |= bool(materials[index][10])
+                    key=(m,uv_name,tuple(obj.color[:3]) if source=='OBJECT' else None)
+                    if key in indices:
+                        index=indices[key]
+                        textured |= bool(materials[index][10])
+                    else:
+                        index=len(materials)
+                        colors=_ColorInputs(warnings,textures,uv_name,obj,mesh,cache)
+                        materials.append(_material(m,warnings,colors,source))
+                        if not colors.dynamic:
+                            indices[key]=index
+                        if colors.attr_uv is not None and materials[index][10]:
+                            attr_coords.append((index,colors.attr_uv))
+                        else:
+                            textured |= bool(materials[index][10])
                     slots.append(index)
                 if topology is not None:
                     identity = (_source_id(obj),_source_id(obj.original.data),
@@ -346,6 +583,15 @@ def collect(depsgraph, width, height):
                                    topology,cache,temporary,tri[ntri:] if tri is not None else None)
                 if chunk is not None:
                     geometry,uv = chunk
+                    if attr_coords:
+                        if uv is None:
+                            uv=np.zeros((len(geometry),6),np.float32)
+                        mirrored=transform.to_3x3().determinant()<0
+                        for index,tc in attr_coords:
+                            if mirrored:
+                                tc=tc[:,::-1]
+                            mask=geometry[:,18]==index
+                            uv[mask]=tc.reshape(-1,6)[mask]
                     if tri is not None and ntri + len(geometry) > len(tri):
                         # Handle different counts across iterator passes safely.
                         triangles.append(tri[:ntri])
@@ -373,9 +619,20 @@ def collect(depsgraph, width, height):
         coords = np.zeros((ntri,6),np.float32)
         for start,uv in uv_chunks:
             coords[start:start+len(uv)] = uv
+    packed=textures.packed()
+    material_data=np.array(materials,np.float32)
+    if topology is not None:
+        # Camera or mesh motion alone keeps history. Changes in exported
+        # colors, texels, UVs or material assignment invalidate old radiance.
+        topology.update(material_data)
+        topology.update(np.ascontiguousarray(tri[:,18]))
+        topology.update(cam[16:19])
+        if packed is not None:
+            topology.update(packed)
+            topology.update(coords)
     history = {} if topology is None else dict(topology=topology.digest(),
                                               view_layer=depsgraph.view_layer.name)
-    return dict(cam=cam, tri=tri, uv=coords, tex=textures.packed(), mat=np.array(materials, np.float32),
+    return dict(cam=cam, tri=tri, uv=coords, tex=packed, mat=material_data,
                 light=np.array(lights, np.float32).reshape(-1, 16),
                 w=width, h=height, samples=settings.samples, bounces=settings.bounces,
                 seed=settings.seed, threads=settings.threads, tile=settings.tile, **history), warnings

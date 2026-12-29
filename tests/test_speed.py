@@ -1,16 +1,16 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run in Blender after installation with --addons astra_ultra."""
+"""Run in Blender after installation with --addons blender_fast_render."""
 import sys
 from pathlib import Path
 import numpy as np
-import astra_ultra
-from astra_ultra import cpu
+import blender_fast_render
+from blender_fast_render import cpu
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gl import scene
 
 def run():
-    assert astra_ultra.bl_info['version']==(6,3,2)
-    print('Testing',astra_ultra.__file__)
+    assert blender_fast_render.bl_info['version']==(6,3,3)
+    print('Testing',blender_fast_render.__file__)
     d=scene()
     d.update(reuse_bvh=True, samples=12)
     def frame(reused):

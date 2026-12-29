@@ -50,6 +50,13 @@ class AstraOptions(bpy.types.PropertyGroup):
             ('VULKAN', "Vulkan · Ray Query", "Any compatible Vulkan 1.2 GPU or software driver"),
             ('DLSS', "RTX + DLSS SR · Optional", "Requires a separately built NVIDIA NGX adapter"),
         ])
+    color_source: EnumProperty(
+        name="Color Source", default='MATERIAL', items=[
+            ('MATERIAL', "Material", "Read shader colors, supported node links and textures"),
+            ('VIEWPORT', "Viewport", "Use the material Viewport Display color"),
+            ('OBJECT', "Object", "Use the object Viewport Display color")])
+    incremental: BoolProperty(name="Incremental CPU", default=True,
+        description="Reuse exact fixed samples. Track affected pixels after material changes. Up to 256 MiB")
     samples: IntProperty(name="Samples", default=16, min=1, max=65536, soft_max=256)
     bounces: IntProperty(name="Max Bounces", default=3, min=0, max=32, soft_max=12)
     seed: IntProperty(name="Seed", default=42, min=0)
@@ -83,7 +90,7 @@ class ASTRA_OT_probe(bpy.types.Operator):
 
 
 class ASTRA_PT_render(bpy.types.Panel):
-    bl_label = "Astra6.3 Ultra"
+    bl_label = "blender-fast-render"
     bl_space_type = 'PROPERTIES'
     bl_region_type = 'WINDOW'
     bl_context = 'render'
@@ -112,6 +119,10 @@ class ASTRA_PT_render(bpy.types.Panel):
         if a.device != 'CPU':
             ui.prop(a, "fallback")
         ui.use_property_split = True
+        ui.prop(a,'color_source')
+        if context.scene.render.image_settings.color_mode=='BW':
+            ui.label(text="Output is B&W. Select RGB or RGBA",icon='ERROR')
+            ui.prop(context.scene.render.image_settings,'color_mode')
         adaptive = a.device == 'CPU' and a.sampling != 'FIXED'
         if a.device == 'CPU':
             ui.prop(a, "sampling")
@@ -130,12 +141,14 @@ class ASTRA_PT_render(bpy.types.Panel):
             ui.prop(a, 'tile')
             ui.prop(a, 'exact_shadows')
             ui.prop(a, 'reuse_bvh')
+            if a.device=='CPU' and not adaptive:
+                ui.prop(a,'incremental')
         ui.prop(context.scene.render, 'film_transparent')
 
 
 class AstraEngine(bpy.types.RenderEngine):
     bl_idname = ID
-    bl_label = 'Astra6.3 Ultra'
+    bl_label = 'blender-fast-render'
     bl_use_preview = False
     bl_use_shading_nodes_custom = False
 
@@ -151,24 +164,24 @@ class AstraEngine(bpy.types.RenderEngine):
             if not dlss_active:
                 temporal.clear()
             if render.use_border or render.use_multiview:
-                raise ValueError("Disable Render Region and Multi-View for Astra")
+                raise ValueError("Disable Render Region and Multi-View for blender-fast-render")
             w = max(1, render.resolution_x * render.resolution_percentage // 100)
             h = max(1, render.resolution_y * render.resolution_percentage // 100)
-            self.update_stats("Astra", "Collecting evaluated scene")
+            self.update_stats("blender-fast-render", "Collecting evaluated scene")
             data, warnings = export.collect(depsgraph, w, h)
             data['exact_shadows'] = a.exact_shadows
             data['reuse_bvh'] = a.reuse_bvh
             if a.device == 'CPU':
-                data.update(sampling=a.sampling,min_samples=a.min_samples,noise=a.noise)
+                data.update(sampling=a.sampling,min_samples=a.min_samples,noise=a.noise,incremental=a.incremental)
             for warning in sorted(warnings):
-                self.report({'WARNING'}, "Astra: " + warning)
+                self.report({'WARNING'}, "blender-fast-render | " + warning)
             converted = time.perf_counter()
             device = a.device
 
             label = 'max spp' if data.get('sampling','FIXED') != 'FIXED' else 'spp'
             def progress(fraction):
                 self.update_progress(fraction)
-                self.update_stats("Astra " + device, f"{a.samples} {label}   {fraction:.0%}")
+                self.update_stats("blender-fast-render " + device, f"{a.samples} {label}   {fraction:.0%}")
                 return self.test_break()
 
             if progress(0.0):
@@ -178,7 +191,7 @@ class AstraEngine(bpy.types.RenderEngine):
                 if not ready:
                     raise RuntimeError(message)
                 if device == 'GL':
-                    print("Astra GL device:", message, flush=True)
+                    print("blender-fast-render GL device:", message, flush=True)
                     if 'software' in message.lower() or 'llvmpipe' in message.lower():
                         self.report({'WARNING'}, 'OpenGL uses software rendering: ' + message)
                     rgba = gl.render(data, progress)
@@ -195,12 +208,15 @@ class AstraEngine(bpy.types.RenderEngine):
             except Exception as exc:
                 if not a.fallback or device == 'CPU':
                     raise
-                self.report({'WARNING'}, f"Astra {device} unavailable: {exc}. Falling back to CPU")
+                self.report({'WARNING'}, f"blender-fast-render {device} unavailable: {exc}. Falling back to CPU")
                 device = 'CPU'
                 rgba = cpu.render(data, progress)
             if self.test_break():
                 return
             traced = time.perf_counter()
+            reused=data.get('stats',{}).get('reused_samples',0)
+            if reused:
+                self.update_stats('blender-fast-render',f"Incremental CPU · {reused:,} samples reused")
             result = self.begin_result(0, 0, w, h)
             try:
                 render_pass = result.layers[0].passes['Combined']
@@ -215,14 +231,14 @@ class AstraEngine(bpy.types.RenderEngine):
             if commit:
                 committed = commit()
             end = time.perf_counter()
-            print(f"Astra6.3 Ultra {device} | {w}x{h} {a.samples} {label} | "
+            print(f"blender-fast-render {device} | {w}x{h} {a.samples} {label} | "
                   f"{len(data['tri'])} tris | export {converted-start:.4f}s | "
                   f"backend {traced-converted:.4f}s | write {end-traced:.4f}s", flush=True)
         except InterruptedError:
-            self.update_stats("Astra", "Cancelled")
+            self.update_stats("blender-fast-render", "Cancelled")
         except Exception as exc:
             traceback.print_exc()
-            self.report({'ERROR'}, "Astra: " + str(exc))
+            self.report({'ERROR'}, "blender-fast-render | " + str(exc))
         finally:
             if dlss_active and not committed:
                 temporal.clear()
@@ -233,6 +249,8 @@ _CLASSES = (AstraOptions, AstraEngine, ASTRA_OT_probe, ASTRA_PT_render)
 
 
 def register():
+    if hasattr(bpy.types.Scene, 'astra'):
+        raise RuntimeError("Disable the older Astra add-on and restart Blender before enabling blender-fast-render")
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.astra = PointerProperty(type=AstraOptions)

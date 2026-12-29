@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 pkg = types.ModuleType("astra_gl_test")
-pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "astra_ultra")]
+pkg.__path__ = [str(Path(__file__).resolve().parents[1] / "blender_fast_render")]
 sys.modules[pkg.__name__] = pkg
 from astra_gl_test import cpu, gl
 

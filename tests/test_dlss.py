@@ -12,7 +12,7 @@ import numpy as np
 
 
 spec = importlib.util.spec_from_file_location("dlss_tested",
-        Path(__file__).resolve().parents[1] / "astra_ultra" / "dlss.py")
+        Path(__file__).resolve().parents[1] / "blender_fast_render" / "dlss.py")
 dlss = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(dlss)
 UUID = "1234567890abcdef0000000000000012"

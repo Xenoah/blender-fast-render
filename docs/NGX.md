@@ -20,8 +20,8 @@
 python optional/ngx/build.py --sdk "<SDK_ROOT>" --project-id "<PROJECT_GUID>" --out "<PRIVATE_BUILD_DIR>"
 ```
 
-5. Blender 終了中に、自分で検証した生成物だけをインストール済み `astra_ultra/bin/` 内の `astra_ngx.dll` または `astra_ngx.so` として配置します。同じ SDK の正規リリース版 Super Resolution ランタイムを `astra_ultra/bin/ngx/` に置きます。対象は `nvngx_dlss.dll` または `libnvidia-ngx-dlss.so.<バージョン>` です。アダプター探索は固定パスに限定し、シンボリックリンクを受け付けません。実行ファイルの真正性を検証する機能はないため、自分が信頼できるファイルのみ使用してください。
-6. Blender の Python コンソールから `from astra_ultra import dlss`、続いて `print(dlss.probe())` を実行します。引数なしでは最初の条件適合 NVIDIA Vulkan アダプターで 1920×1080 を試します。レンダーとの一致確認には `dlss.probe(uuid, width, height)` を使います。UUID は Vulkan の `deviceUUID` 16 バイトを順序どおりに並べた 32 桁の十六進文字列です。
+5. Blender 終了中に、自分で検証した生成物だけをインストール済み `blender_fast_render/bin/` 内の `astra_ngx.dll` または `astra_ngx.so` として配置します。同じ SDK の正規リリース版 Super Resolution ランタイムを `blender_fast_render/bin/ngx/` に置きます。対象は `nvngx_dlss.dll` または `libnvidia-ngx-dlss.so.<バージョン>` です。アダプター探索は固定パスに限定し、シンボリックリンクを受け付けません。実行ファイルの真正性を検証する機能はないため、自分が信頼できるファイルのみ使用してください。
+6. Blender の Python コンソールから `from blender_fast_render import dlss`、続いて `print(dlss.probe())` を実行します。引数なしでは最初の条件適合 NVIDIA Vulkan アダプターで 1920×1080 を試します。レンダーとの一致確認には `dlss.probe(uuid, width, height)` を使います。UUID は Vulkan の `deviceUUID` 16 バイトを順序どおりに並べた 32 桁の十六進文字列です。
 
 ## 接続仕様と制限
 

@@ -10,15 +10,15 @@ Astra の ZIP を Blender にインストールし、ソースのルートを作
 python3 -m pip install numpy scipy Pillow "OpenEXR>=3.3,<4"
 ```
 
-バックグラウンド測定では `--factory-startup` と `--addons astra_ultra` を使い、ユーザーの設定を保存しません。ほかのレンダリング処理を止め、測定ごとに別の出力ディレクトリを使ってください。測定記録には GPU UUID、PCI アドレス、機種名、OS、ドライバー版が含まれるため、共有前に確認してください。
+バックグラウンド測定では `--factory-startup` と `--addons blender_fast_render` を使い、ユーザーの設定を保存しません。ほかのレンダリング処理を止め、測定ごとに別の出力ディレクトリを使ってください。測定記録には GPU UUID、PCI アドレス、機種名、OS、ドライバー版が含まれるため、共有前に確認してください。
 
 ## RTX 実機
 
 まずデバイスの照合だけを行います。次のコマンドで本測定を実行し、最後に線形 EXR を読み直して集計します。
 
 ```sh
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/vk_bench.py -- --hardware --probe-only
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/vk_bench.py -- --hardware --out vk-rtx --repeats 5
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/vk_bench.py -- --hardware --probe-only
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/vk_bench.py -- --hardware --out vk-rtx --repeats 5
 python3 tests/vk_bench.py --report vk-rtx
 ```
 
@@ -29,7 +29,7 @@ python3 tests/vk_bench.py --report vk-rtx
 ## Mesa での単独検証
 
 ```sh
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/vk_bench.py -- --software --out vk-mesa
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/vk_bench.py -- --software --out vk-mesa
 python3 tests/vk_bench.py --report vk-mesa
 ```
 
@@ -50,8 +50,8 @@ python3 tests/vk_bench.py --report vk-mesa
 旧版の `timings.json`、`gl.json`、`astra.exr`、`gl.exr`、`reference.exr` があるディレクトリを `prior` とします。新版は別の `current` に出力します。
 
 ```sh
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/bench.py -- --mode astra --out current
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/bench.py -- --mode gl --out current
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/bench.py -- --mode astra --out current
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/bench.py -- --mode gl --out current
 python3 tests/vk_compare.py --reference prior --current current
 ```
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Generate the original Pelagos astronomical instrument stress-test scene.
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 -P tests/heavy_scene.py -- output.blend
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/heavy_scene.py -- output.blend
 """
 import sys, runpy, math, random
 from pathlib import Path

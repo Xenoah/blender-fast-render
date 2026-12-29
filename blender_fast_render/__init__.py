@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 bl_info = {
-    "name": "Astra6.3 Ultra",
-    "author": "Astra Engine",
-    "version": (6, 3, 2),
+    "name": "blender-fast-render",
+    "author": "blender-fast-render contributors",
+    "version": (6, 3, 3),
     "blender": (4, 3, 0),
-    "location": "Render Properties > Render Engine > Astra6.3 Ultra",
+    "location": "Render Properties > Render Engine > blender-fast-render",
     "description": "Rust CPU, OpenGL and Vulkan KHR ray-query path tracing for final frames",
     "category": "Render",
 }

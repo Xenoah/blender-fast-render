@@ -27,6 +27,7 @@ impl Plan {
         scene: &Scene,
         output: &mut [[f32; 4]],
         progress: Option<Progress>,
+        saved: Option<&crate::history::Frame>,
     ) -> Option<u64> {
         let guided = self.mode == 2;
         let mut guides = if guided {
@@ -61,6 +62,15 @@ impl Plan {
                     } else {
                         vec![]
                     };
+                    // Each worker exclusively owns one tile. No lock is held
+                    // during a Blender callback or while sending a completed tile.
+                    let mut memo = saved.map(|frame| {
+                        let mut tile = frame.tiles[id].lock().unwrap_or_else(|e| e.into_inner());
+                        if tile.is_empty() {
+                            tile.resize(tw * th, crate::history::Pixel::default());
+                        }
+                        tile
+                    });
                     let mut traced = 0u64;
                     for y in y0..y0 + th {
                         if stop.load(Relaxed) {
@@ -80,23 +90,43 @@ impl Plan {
                                 traced += u64::from(n);
                                 continue;
                             }
-                            traced += u64::from(self.samples);
+                            let mut first = 0;
                             let mut sum = V::ZERO;
                             let mut alpha = 0.;
-                            for s in 0..self.samples {
+                            let mut seen = 0;
+                            let prev = memo.as_mut().map(|tile| &mut tile[pixels.len()]);
+                            if let (Some(frame), Some(p)) = (saved, prev.as_ref()) {
+                                if frame.changed & p.seen == 0 {
+                                    first = frame.samples;
+                                    sum = V::of(&p.sum);
+                                    alpha = p.sum[3];
+                                    seen = p.seen;
+                                }
+                            }
+                            traced += u64::from(self.samples - first);
+                            for s in first..self.samples {
                                 if s & 255 == 255 && stop.load(Relaxed) {
                                     return;
                                 }
                                 let stream = Stream::new((y * self.w + x) as u32, s, self.seed);
-                                let (rgb, a) = scene.sample(x, y, stream);
+                                let (rgb, a) = if saved.is_some() {
+                                    scene.tracked(x, y, stream, &mut seen)
+                                } else {
+                                    scene.sample(x, y, stream)
+                                };
                                 sum = sum + rgb;
                                 alpha += a;
+                            }
+                            if let Some(p) = prev {
+                                p.sum = [sum.0, sum.1, sum.2, alpha];
+                                p.seen = seen;
                             }
                             let weight = 1. / self.samples as f32;
                             let V(r, g, b) = sum * weight;
                             pixels.push([r, g, b, alpha * weight]);
                         }
                     }
+                    drop(memo);
                     if send.send((x0, y0, tw, pixels, aux, traced)).is_err() {
                         return;
                     }

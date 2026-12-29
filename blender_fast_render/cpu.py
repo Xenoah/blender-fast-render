@@ -12,14 +12,14 @@ import numpy as np
 @lru_cache(maxsize=1)
 def library():
     if platform.machine().lower() not in ('amd64', 'x86_64') or C.sizeof(C.c_void_p) != 8:
-        raise RuntimeError("Astra requires x86-64")
+        raise RuntimeError("blender-fast-render requires x86-64")
     filename = {'linux': 'libastra.so', 'win32': 'astra.dll'}.get(sys.platform)
     if filename is None:
-        raise RuntimeError("Astra requires Linux or Windows")
+        raise RuntimeError("blender-fast-render requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x06030201:
-        raise RuntimeError("Mismatched Astra library. Reinstall the complete Blender add-on")
+    if dll.astra_version() != 0x06030301:
+        raise RuntimeError("Mismatched blender-fast-render library. Reinstall the complete Blender add-on")
     return dll
 
 
@@ -67,13 +67,13 @@ def render(data, progress):
     else:
         uv, tex = _rows(uv, 6), _rows(tex, 4)
         if len(uv) != len(tri):
-            raise ValueError('Astra needs one UV row per triangle')
+            raise ValueError('blender-fast-render needs one UV row per triangle')
     mode = {'FIXED': 0, 'ADAPTIVE': 1, 'GUIDED': 2}[data.get('sampling', 'FIXED')]
     minimum = int(data.get('min_samples', 4))
     threshold = int(round(float(data.get('noise', .24)) * 1000000))
     fields = [w, h, data['samples'], data['bounces'], data['tile'], data['threads'],
               data['seed'], len(tri), len(mat), len(light), len(tex),
-              int(data.get('exact_shadows', False)), mode, minimum, threshold, int(data.get('reuse_bvh', False))]
+              int(data.get('exact_shadows', False)), mode, minimum, threshold, int(data.get('reuse_bvh',False)) | (int(data.get('incremental',False) and mode == 0)<<1)]
     if any(not 0 <= int(v) <= 0xffffffff for v in fields) or not 0 < w*h <= 268435456:
         raise ValueError("Invalid scene dimensions or render settings")
     config = np.asarray(fields, dtype=np.uint32)
@@ -96,12 +96,14 @@ def render(data, progress):
     if errors:
         raise errors[0]
     if status == 1:
-        raise InterruptedError('Astra CPU render cancelled')
+        raise InterruptedError('blender-fast-render CPU render cancelled')
     if status:
-        raise RuntimeError(f'Astra CPU error {status}')
+        raise RuntimeError(f'blender-fast-render CPU error {status}')
     if not np.isfinite(output).all():
-        raise FloatingPointError('Astra returned invalid pixel values')
+        raise FloatingPointError('blender-fast-render returned invalid pixel values')
     data['stats'] = dict(paths=int(stats[0]), mean_spp=int(stats[0])/(w*h),
                         bvh_us=int(stats[1]), reused=bool(stats[2]))
-    print('Astra CPU stats', data['stats'], flush=True)
+    if mode==0:
+        data['stats'].update(reused_samples=w*h*int(data['samples'])-int(stats[0]))
+    print('blender-fast-render CPU stats', data['stats'], flush=True)
     return output

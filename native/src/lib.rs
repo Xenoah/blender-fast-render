@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod bvh;
+mod history;
 #[no_mangle]
 pub extern "C" fn astra_clear_cache() {
     bvh::clear_cache();
+    history::clear();
 }
 mod adaptive;
 mod integrator;
@@ -10,7 +12,7 @@ mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x06030201
+    0x06030301
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and
@@ -42,7 +44,7 @@ use tiles::{Plan, Progress};
 /// All buffers must be aligned and live for the synchronous call. config is
 /// [w,h,spp,bounces,tile,threads,seed,n_tri,n_mat,n_light,n_texels,exact_shadows,mode,min_spp,noise_ppm,cache]. Input arrays must
 /// have the indicated row count. UV rows are per triangle and optional
-/// if n_texels=0. The disjoint writable output has w*h rows.
+/// if n_texels=0. Cache bits 0/1 enable BVH and fixed-sample reuse, respectively. The disjoint writable output has w*h rows.
 /// Optional stats must be writable and disjoint, three u64 values.
 /// Progress runs only on the caller's thread and must not unwind.
 #[no_mangle]
@@ -78,7 +80,7 @@ pub unsafe extern "C" fn astra_render(
             || mode > 2
             || !(2..=65536).contains(&minimum)
             || !(1000..=1000000).contains(&ppm)
-            || cache > 1
+            || cache > 3
             || bounces > 32
             || !(4..=128).contains(&tile)
             || threads > 256
@@ -121,18 +123,30 @@ pub unsafe extern "C" fn astra_render(
         } else {
             threads as usize
         };
+        let lights = std::slice::from_raw_parts(light, nl as usize);
+        let saved = if mode == 0 && cache & 2 != 0 {
+            history::Frame::start(history::Inputs {
+                config: *config,
+                camera: &*camera,
+                tri: tris,
+                materials,
+                lights,
+                uv: atlas.as_ref().map_or(&[], |a| a.uv),
+                atlas: atlas.as_ref().map_or(&[], |a| a.texels),
+            })
+        } else {
+            history::clear();
+            None
+        };
         let started = std::time::Instant::now();
-        let (mesh, reused) = bvh::Mesh::cached(tris, cache != 0, workers);
+        let (mesh, reused) = bvh::Mesh::cached(tris, cache & 1 != 0, workers);
         let build_us = started.elapsed().as_micros() as u64;
         let scene = Scene {
             mesh,
             atlas,
             exact_shadows: exact != 0,
             mats: materials.iter().map(Material::new).collect(),
-            lights: std::slice::from_raw_parts(light, nl as usize)
-                .iter()
-                .map(Light::new)
-                .collect(),
+            lights: lights.iter().map(Light::new).collect(),
             cam: &*camera,
             bounces,
         };
@@ -151,7 +165,11 @@ pub unsafe extern "C" fn astra_render(
             &scene,
             std::slice::from_raw_parts_mut(output, w * h),
             progress,
+            saved.as_ref(),
         ) {
+            if let Some(frame) = saved {
+                frame.commit(samples);
+            }
             if !stats.is_null() {
                 *stats = [paths, build_us, reused as u64];
             }

@@ -1,4 +1,4 @@
-# Astra6.3 Ultra の Vulkan 計算シェーダー
+# blender-fast-render の Vulkan 計算シェーダー
 
 `native/shaders/ray.comp` は GLSL 4.60 と `GL_EXT_ray_query` を使い、カメラからの光線、間接光、シャドウレイを Vulkan の加速構造に問い合わせます。配布用モジュール `native/shaders/ray.spv` のターゲットは Vulkan 1.2、SPIR-V 1.5 です。実行には対応デバイスと、ホスト側で有効にしたレイクエリおよび加速構造の機能が必要です。GPU の型番やハードウェアによる加速の有無は SPIR-V の検証では判断できません。[Khronos の VK_KHR_ray_query 仕様](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_ray_query.html) ／ [Vulkan レイトレーシングの構成](https://docs.vulkan.org/guide/latest/extensions/ray_tracing.html)
 
@@ -24,7 +24,7 @@ Astra のシェーダーと生成スクリプトには GPL-3.0-or-later を適�
 
 ## ソースの保守
 
-`scripts/compile_shader.py` は `astra_ultra/pathtrace.comp` からサンプリング、材質、照明、テクスチャ、パストレーシングの処理を取り出します。Vulkan では三角形を元の順序で参照し、交差判定には `rayQueryInitializeEXT` と `rayQueryProceedEXT` を使います。影の有無だけを調べる場合は最初の交差で終了し、通常の光線には最も近い三角形の番号、距離、重心座標を返します。透過材質もまず面に当て、積分処理で反射または屈折を選択します。全光源を直接評価します。[GLSL_EXT_ray_query の仕様](https://github.com/KhronosGroup/GLSL/blob/main/extensions/ext/GLSL_EXT_ray_query.txt)
+`scripts/compile_shader.py` は `blender_fast_render/pathtrace.comp` からサンプリング、材質、照明、テクスチャ、パストレーシングの処理を取り出します。Vulkan では三角形を元の順序で参照し、交差判定には `rayQueryInitializeEXT` と `rayQueryProceedEXT` を使います。影の有無だけを調べる場合は最初の交差で終了し、通常の光線には最も近い三角形の番号、距離、重心座標を返します。透過材質もまず面に当て、積分処理で反射または屈折を選択します。全光源を直接評価します。[GLSL_EXT_ray_query の仕様](https://github.com/KhronosGroup/GLSL/blob/main/extensions/ext/GLSL_EXT_ray_query.txt)
 
 共通の描画処理を変更する場合は OpenGL のソースを、Vulkan 固有のデータ配置や交差処理を変更する場合は生成スクリプトを編集します。生成済みの `ray.comp` を直接編集すると次のビルドで変更が消えます。
 

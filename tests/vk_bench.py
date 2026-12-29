@@ -130,7 +130,7 @@ def import_reference(src,dest,meta):
 def run(args):
     import bpy
     import bench
-    from astra_ultra import vulkan
+    from blender_fast_render import vulkan
     if not bpy.app.background or any(item.startswith('--cycles-device') for item in sys.argv):
         raise ValueError('Run in background mode without Cycles device overrides')
     start = time.perf_counter()

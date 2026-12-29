@@ -20,9 +20,9 @@ export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="$PWD/scripts/wincc"
 cargo build --locked --offline --manifest-path native/Cargo.toml --release --target x86_64-pc-windows-gnu
 dll=native/target/x86_64-pc-windows-gnu/release/astra.dll
 scripts/wincc --verify "$dll"
-mkdir -p astra_ultra/bin
-cp "$dll" astra_ultra/bin/astra.dll
-scripts/wincc --notices astra_ultra/licenses
+mkdir -p blender_fast_render/bin
+cp "$dll" blender_fast_render/bin/astra.dll
+scripts/wincc --notices blender_fast_render/licenses
 ```
 
 同じ版の Zig が導入済みなら、pip の行を省き、`ZIG` をその実行ファイルの絶対パスにします。配布時には Astra 本体のライセンス、上で生成した `licenses/` 全体、対応するソースとビルド手順を揃えてください。コンパイラー本体、Windows のシステム DLL、作業ディレクトリは ZIP に入れません。ツールチェーンの版を変更したらライセンス資料とバイナリ検査結果も更新します。

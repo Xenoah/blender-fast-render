@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""blender -b --factory-startup --addons astra_ultra --python-exit-code 1 -P tests/texture.py -- [--gl]"""
+"""blender -b --factory-startup --addons blender_fast_render --python-exit-code 1 -P tests/texture.py -- [--gl]"""
 import argparse
 import math
 from pathlib import Path
@@ -9,7 +9,7 @@ import tempfile
 import bpy
 import numpy as np
 
-from astra_ultra import export
+from blender_fast_render import export
 
 # Blender scanlines run from bottom to top. First row red and green, top blue and yellow.
 COLORS = np.array([[1,0,0,1], [0,1,0,1], [0,0,1,1], [1,1,0,1]],np.float32)

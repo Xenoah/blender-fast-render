@@ -1,4 +1,4 @@
-# Astra6.3 Ultra の OpenGL バックエンド
+# blender-fast-render の OpenGL バックエンド
 
 OpenGL 4.3 の計算シェーダーで三角形の交差判定、影、直接照明、間接光、画素の積算を行います。シーン変換と BVH の構築には CPU を使います。計算シェーダーの実行先は OpenGL ドライバーが決めます。コンソールの `Astra OpenGL` 行に実装名とバージョンが出ます。[Khronos の計算シェーダー仕様解説](https://wikis.khronos.org/opengl/GLAPI/glDispatchCompute)
 
@@ -7,7 +7,7 @@ OpenGL 4.3 の計算シェーダーで三角形の交差判定、影、直接照
 - **Linux x86-64** では `libEGL.so.1` と OpenGL 4.3 core のドライバーが必要です。EGL のデバイス列挙が利用できる場合は、ソフトウェアと申告されたデバイスを後回しにして試します。Mesa のサーフェスレス環境と既定のディスプレイも候補に含めます。1×1 の Pbuffer を作って動作するため、EGL ドライバーが対応していれば画面を接続せずに実行できます。[Khronos の EGL デバイス拡張](https://registry.khronos.org/EGL/extensions/EXT/EGL_EXT_platform_device.txt)
 - **Windows x64** では非表示のウィンドウを作成し、WGL で OpenGL 4.3 core を要求します。GPU メーカーの対応ドライバーが必要です。Windows 実機での動作は未確認です。[Microsoft の WGL コンテキスト作成手順](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/nf-wingdi-wglcreatecontext) ／ [Khronos の WGL 拡張仕様](https://registry.khronos.org/OpenGL/extensions/ARB/WGL_ARB_create_context.txt)
 - **表示名が `Software CPU | llvmpipe` の場合は CPU 実行です。** 既知のソフトウェア実装を名前で識別します。未知の仮想ドライバーなどは判別できない場合があります。デバイス検出時は実際にコンテキストを作り、同梱の計算シェーダーをコンパイル・リンクします。検出に成功しても、大きなシーンはバッファーや空きメモリーの制約を受けます。[Mesa の LLVMpipe 解説](https://docs.mesa3d.org/drivers/llvmpipe.html)
-- シェーダーはアドオンの `astra_ultra/pathtrace.comp` です。GL ローダーは Python の ctypes で OS の API を呼び出します。このアドオンは OpenGL ドライバーや外部の GL ライブラリを同梱しません。
+- シェーダーはアドオンの `blender_fast_render/pathtrace.comp` です。GL ローダーは Python の ctypes で OS の API を呼び出します。このアドオンは OpenGL ドライバーや外部の GL ライブラリを同梱しません。
 - GL のコンテキストは Blender の描画用コンテキストと分離します。ワーカースレッドは渡された配列だけを読み、Blender API の呼び出しはレンダー元のスレッドに限定します。中断時もワーカーの終了を待ちます。ドライバーのコンパイル、BVH 構築、実行中の GPU 処理が終わるまでは中断が遅れることがあります。[Blender のスレッド利用上の注意](https://docs.blender.org/api/main/info_gotchas_threading.html)
 
 ## 速度と画質に関わる設計

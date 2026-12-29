@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Rebuild a studio still life and run a repeatable Blender render benchmark.
 
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 \
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 \
     -P tests/bench.py -- --mode all --quality --out results
 """
 import argparse
@@ -374,6 +374,8 @@ def run(args):
             scene.cycles.seed = seed
         else:
             scene.render.engine = 'ASTRA_ULTRA'
+            if hasattr(scene.astra, 'incremental'):
+                scene.astra.incremental = False  # always trace a complete benchmark frame
             scene.astra.threads = args.threads
             scene.astra.tile = args.tile
             scene.astra.seed = seed

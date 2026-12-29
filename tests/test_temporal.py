@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from astra_ultra import temporal
+from blender_fast_render import temporal
 
 
 def test_history():
@@ -66,7 +66,7 @@ def test_history():
 
 def test_blender():
     import bpy
-    from astra_ultra import export
+    from blender_fast_render import export
     # Only the exporter runs. A registration-free source test needs no GPU SDK.
     if not hasattr(bpy.types.Scene,'astra'):
         bpy.types.Scene.astra = SimpleNamespace(device='CPU',samples=1,bounces=2,

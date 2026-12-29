@@ -49,7 +49,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
 fn abi_layout() {
     assert_eq!(std::mem::size_of::<V>(), 12);
     assert_eq!(std::mem::size_of::<bvh::Node>(), 32);
-    assert_eq!(astra_version(), 0x06030201);
+    assert_eq!(astra_version(), 0x06030301);
 }
 #[test]
 fn parallel_slab_clipping_and_nearest() {
@@ -151,7 +151,7 @@ fn empty_and_transparent() {
     let scene = Scene {
         mesh: Mesh::new(&[]),
         mats: vec![],
-        lights: vec![],
+        lights: Default::default(),
         cam: &cam,
         bounces: 3,
         atlas: None,

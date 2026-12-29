@@ -202,10 +202,216 @@ impl<'a> Surface<'a> {
     }
 }
 
+// Retain scalar handling for the primary light and groups containing point
+// or sun lights. The tail is packed once for four-wide direct lighting.
+#[derive(Default)]
+pub struct Lights {
+    scalar: Vec<Light>,
+    packets: Vec<area::Packet>,
+}
+impl FromIterator<Light> for Lights {
+    fn from_iter<I: IntoIterator<Item = Light>>(lights: I) -> Self {
+        let scalar: Vec<_> = lights.into_iter().collect();
+        let n = scalar
+            .iter()
+            .skip(1)
+            .rev()
+            .take_while(|l| l.kind == 2)
+            .count()
+            / 4;
+        let packets = scalar[scalar.len() - 4 * n..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|l| area::Packet::new(l))
+            .collect();
+        Self { scalar, packets }
+    }
+}
+
+mod area {
+    use super::*;
+    use std::arch::x86_64::*;
+    use std::ops::{Add, Div, Mul, Sub};
+    // SSE2 is baseline on the two x86-64 targets. All values have four
+    // independent lanes. No reductions or reassociation across lights.
+    #[derive(Clone, Copy)]
+    struct F(__m128);
+    impl F {
+        #[inline(always)]
+        fn new(a: [f32; 4]) -> Self {
+            Self(unsafe { _mm_setr_ps(a[0], a[1], a[2], a[3]) })
+        }
+        #[inline(always)]
+        fn splat(x: f32) -> Self {
+            Self(unsafe { _mm_set1_ps(x) })
+        }
+        #[inline(always)]
+        fn sqrt(self) -> Self {
+            Self(unsafe { _mm_sqrt_ps(self.0) })
+        }
+        #[inline(always)]
+        fn max(self, x: f32) -> Self {
+            Self(unsafe { _mm_max_ps(self.0, Self::splat(x).0) })
+        }
+        #[inline(always)]
+        fn saturate(self) -> Self {
+            Self(unsafe { _mm_min_ps(self.max(0.).0, Self::splat(1.).0) })
+        }
+        #[inline(always)]
+        fn lane(self, i: usize) -> f32 {
+            (unsafe { std::mem::transmute::<__m128, [f32; 4]>(self.0) })[i]
+        }
+    }
+    macro_rules! binary {
+        ($op:ident,$name:ident,$intrinsic:ident) => {
+            impl $op for F {
+                type Output = F;
+                #[inline(always)]
+                fn $name(self, rhs: F) -> F {
+                    F(unsafe { $intrinsic(self.0, rhs.0) })
+                }
+            }
+        };
+    }
+    binary!(Add, add, _mm_add_ps);
+    binary!(Sub, sub, _mm_sub_ps);
+    binary!(Mul, mul, _mm_mul_ps);
+    binary!(Div, div, _mm_div_ps);
+    #[derive(Clone, Copy)]
+    struct Vector(F, F, F);
+    impl Vector {
+        #[inline(always)]
+        fn broadcast(v: V) -> Self {
+            Self(F::splat(v.0), F::splat(v.1), F::splat(v.2))
+        }
+        #[inline(always)]
+        fn dot(self, b: Self) -> F {
+            self.0 * b.0 + self.1 * b.1 + self.2 * b.2
+        }
+        #[inline(always)]
+        fn lane(self, i: usize) -> V {
+            V(self.0.lane(i), self.1.lane(i), self.2.lane(i))
+        }
+    }
+    impl Mul<F> for Vector {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, t: F) -> Self {
+            Self(self.0 * t, self.1 * t, self.2 * t)
+        }
+    }
+    impl Mul for Vector {
+        type Output = Self;
+        #[inline(always)]
+        fn mul(self, b: Self) -> Self {
+            Self(self.0 * b.0, self.1 * b.1, self.2 * b.2)
+        }
+    }
+    impl Add for Vector {
+        type Output = Self;
+        #[inline(always)]
+        fn add(self, b: Self) -> Self {
+            Self(self.0 + b.0, self.1 + b.1, self.2 + b.2)
+        }
+    }
+    impl Sub for Vector {
+        type Output = Self;
+        #[inline(always)]
+        fn sub(self, b: Self) -> Self {
+            Self(self.0 - b.0, self.1 - b.1, self.2 - b.2)
+        }
+    }
+
+    pub(super) struct Packet {
+        pos: Vector,
+        u: Vector,
+        v: Vector,
+        n: Vector,
+        color: Vector,
+        area: F,
+    }
+
+    impl Packet {
+        pub(super) fn new(l: &[Light]) -> Self {
+            let field = |read: fn(&Light) -> V| {
+                Vector(
+                    F::new(std::array::from_fn(|i| read(&l[i]).0)),
+                    F::new(std::array::from_fn(|i| read(&l[i]).1)),
+                    F::new(std::array::from_fn(|i| read(&l[i]).2)),
+                )
+            };
+            Self {
+                pos: field(|v| v.pos),
+                u: field(|v| v.u),
+                v: field(|v| v.v),
+                n: field(|v| v.n),
+                color: field(|v| v.color),
+                area: F::new(std::array::from_fn(|i| l[i].area)),
+            }
+        }
+
+        // Match Light::sample, Surface::eval and power while keeping the
+        // order of random draws and the scalar reservoir reduction unchanged.
+        #[inline]
+        pub(super) fn direct(
+            &self,
+            p: V,
+            geom: V,
+            s: &Surface,
+            stream: &mut Stream,
+            mis: bool,
+            mut accept: impl FnMut(V, f32, V),
+        ) {
+            let pairs: [_; 4] = std::array::from_fn(|_| stream.pair());
+            let a = F::new(pairs.map(|t| t.0 - 0.5));
+            let b = F::new(pairs.map(|t| t.1 - 0.5));
+            let delta = self.pos - Vector::broadcast(p) + self.u * a + self.v * b;
+            let d2 = delta.dot(delta).max(EPS);
+            let t = d2.sqrt();
+            let one = F::splat(1.);
+            let wi = delta * (one / t);
+            let factor = self.area * self.n.dot(wi).max(0.) / d2;
+            let radiance = self.color * factor;
+            let wo = Vector::broadcast(s.wo);
+            let n = Vector::broadcast(s.n);
+            let cos = wi.dot(n).max(0.);
+            let flat = wi.dot(Vector::broadcast(geom));
+            let h = wo + wi;
+            let h = h * (one / h.dot(h).sqrt().max(1e-20));
+            let nh = n.dot(h).saturate();
+            let m = s.m;
+            let a2 = F::splat(m.alpha2);
+            let denom = nh * nh * (a2 - one) + one;
+            let spec = F::splat(m.ggx_scale) / (denom * denom) * F::splat(0.25) * F::splat(s.g1);
+            let g2 = F::splat(2.) * cos / (cos + (cos * cos * (one - a2) + a2).sqrt());
+            let r = one - wo.dot(h).saturate();
+            let r2 = r * r;
+            let f = Vector::broadcast(m.f0) + Vector::broadcast(V::ONE - m.f0) * (r2 * r2 * r);
+            let opaque = F::splat(1. - m.trans);
+            let bsdf = (Vector::broadcast(m.diff) * cos + f * (spec * g2)) * opaque;
+            let mut energy = bsdf * radiance;
+            if mis {
+                let pdf = (spec * F::splat(m.p_spec)
+                    + cos * F::splat(INV_PI) * F::splat(1. - m.p_spec))
+                    * opaque;
+                let ratio = pdf / (one / factor);
+                energy = energy * (one / (one + ratio * ratio));
+            }
+            for i in 0..4 {
+                if flat.lane(i) <= 0. || cos.lane(i) <= 0. || radiance.lane(i).max() <= 0. {
+                    continue;
+                }
+                accept(wi.lane(i), t.lane(i), energy.lane(i));
+            }
+        }
+    }
+}
+
 pub struct Scene<'a> {
     pub mesh: Mesh<'a>,
     pub mats: Vec<Material>,
-    pub lights: Vec<Light>,
+    pub lights: Lights,
     pub cam: &'a [f32; 24],
     pub bounces: u32,
     pub atlas: Option<crate::textures::Atlas<'a>>,
@@ -213,7 +419,10 @@ pub struct Scene<'a> {
 }
 impl Scene<'_> {
     pub fn sample(&self, x: usize, y: usize, stream: Stream) -> (V, f32) {
-        self.path::<false>(x, y, stream, &mut crate::adaptive::Guide::default())
+        self.path::<false, false>(x, y, stream, &mut crate::adaptive::Guide::default(), &mut 0)
+    }
+    pub fn tracked(&self, x: usize, y: usize, stream: Stream, seen: &mut u64) -> (V, f32) {
+        self.path::<false, true>(x, y, stream, &mut crate::adaptive::Guide::default(), seen)
     }
     pub fn guided(
         &self,
@@ -222,14 +431,15 @@ impl Scene<'_> {
         stream: Stream,
         guide: &mut crate::adaptive::Guide,
     ) -> (V, f32) {
-        self.path::<true>(x, y, stream, guide)
+        self.path::<true, false>(x, y, stream, guide, &mut 0)
     }
-    fn path<const GUIDED: bool>(
+    fn path<const GUIDED: bool, const TRACK: bool>(
         &self,
         x: usize,
         y: usize,
         mut stream: Stream,
         guide: &mut crate::adaptive::Guide,
+        seen: &mut u64,
     ) -> (V, f32) {
         let c = self.cam;
         let origin = V::of(c);
@@ -252,7 +462,7 @@ impl Scene<'_> {
             let hit = self.mesh.trace::<false>(&ray, min_t, max_t);
             if depth > 0 {
                 let end = hit.map_or(FAR, |h| h.t);
-                for light in &self.lights {
+                for light in &self.lights.scalar {
                     if light.kind == 2 {
                         if let Some(value) = light.intersect(&ray, end, prev_pdf) {
                             sum = sum + throughput * value;
@@ -269,6 +479,9 @@ impl Scene<'_> {
             };
             let tri = &self.mesh.raw[h.index];
             let id = tri[18] as usize;
+            if TRACK {
+                *seen |= crate::history::bit(id);
+            }
             let mut m = &self.mats[id];
             let sampled;
             if m.textured {
@@ -318,8 +531,8 @@ impl Scene<'_> {
                 // Independent stream keeps the BSDF dimensions stable.
                 let mut reservoir = stream.shadow_stream();
                 let mut total = 0.;
-                let separate = if self.exact_shadows || self.lights.len() <= 2 {
-                    self.lights.len()
+                let separate = if self.exact_shadows || self.lights.scalar.len() <= 2 {
+                    self.lights.scalar.len()
                 } else {
                     usize::from(depth == 0)
                 };
@@ -327,7 +540,23 @@ impl Scene<'_> {
                 // Keep the original weight until visibility is known. Normalizing
                 // every interim winner wastes work when it loses or is occluded.
                 let mut chosen = (V::ZERO, 0., V::ZERO, 0.);
-                for (i, light) in self.lights.iter().enumerate() {
+                let mut consider = |wi: V, dist: f32, contribution: V| {
+                    let weight = contribution.lum();
+                    if weight <= 0. {
+                        return;
+                    }
+                    total += weight;
+                    if reservoir.scalar() * total < weight || chosen.1 == 0. {
+                        chosen = (wi, dist, contribution, weight);
+                    }
+                };
+                let packets = if self.exact_shadows {
+                    &[][..]
+                } else {
+                    &self.lights.packets[..]
+                };
+                let count = self.lights.scalar.len() - 4 * packets.len();
+                for (i, light) in self.lights.scalar[..count].iter().enumerate() {
                     let (wi, dist, pdf, radiance) = light.sample(p, &mut stream);
                     let cosine = wi.dot(n);
                     if wi.dot(geom) <= 0. || cosine <= 0. || radiance.max() <= 0. {
@@ -353,15 +582,18 @@ impl Scene<'_> {
                     if i < separate {
                         local = local + contribution;
                     } else {
-                        let weight = contribution.lum();
-                        if weight <= 0. {
-                            continue;
-                        }
-                        total += weight;
-                        if reservoir.scalar() * total < weight || chosen.1 == 0. {
-                            chosen = (wi, dist, contribution, weight);
-                        }
+                        consider(wi, dist, contribution);
                     }
+                }
+                for packet in packets {
+                    packet.direct(
+                        p,
+                        geom,
+                        &surf,
+                        &mut stream,
+                        depth < self.bounces,
+                        &mut consider,
+                    );
                 }
                 if total > 0.
                     && self
@@ -404,5 +636,66 @@ impl Scene<'_> {
             max_t = FAR;
         }
         (sum, 1.)
+    }
+}
+
+// Preserve all RNG calls and operation ordering. Test the packet path
+// against the scalar lighting calculation for visible and rejected lights.
+#[test]
+fn area_lighting_preserves_stream_and_contributions() {
+    let lights: Vec<_> = (0..4)
+        .map(|i| {
+            let t = i as f32;
+            Light::new(&[
+                t - 1.,
+                0.4 * t,
+                0.5 + t,
+                2.,
+                3.,
+                2.,
+                1.,
+                0.,
+                2.,
+                0.,
+                0.,
+                0.,
+                0.,
+                if i == 2 { -1. } else { 1. },
+                0.,
+                0.,
+            ])
+        })
+        .collect();
+    let packet = area::Packet::new(&lights);
+    let geom = V(0., 0., 1.);
+    for i in 0..512 {
+        let v = i as f32 / 511.;
+        let material = Material::new(&[0.9, 0.7, 0.2, v, 0., 0., 0., 1. - v, 1.5, v / 2., 0., 0.]);
+        let surf = Surface::new(&material, V(v - 0.5, v, 0.2).unit(), V(0., 0.3, 1.).unit());
+        let position = V(v * 2., v * 1.5, v * 3.);
+        let mut rng = Stream::new(i, i % 16, 42);
+        let mut reference = Stream::new(i, i % 16, 42);
+        let mis = i % 2 == 0;
+        let mut expected = vec![];
+        for light in &lights {
+            let (wi, dist, pdf, rad) = light.sample(position, &mut reference);
+            let c = wi.dot(surf.n);
+            if wi.dot(geom) <= 0. || c <= 0. || rad.max() <= 0. {
+                continue;
+            }
+            let (bsdf, p_bsdf) = surf.eval(wi, c);
+            let weight = if mis && pdf > 0. {
+                power(pdf, p_bsdf)
+            } else {
+                1.
+            };
+            expected.push((wi, dist, bsdf * rad * weight));
+        }
+        let mut actual = vec![];
+        packet.direct(position, geom, &surf, &mut rng, mis, |wi, dist, energy| {
+            actual.push((wi, dist, energy))
+        });
+        assert_eq!(actual, expected);
+        assert_eq!(rng.pair(), reference.pair());
     }
 }

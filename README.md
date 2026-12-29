@@ -1,11 +1,13 @@
-# Astra6.3 Ultra
+# blender-fast-render
 
-Blender の F12 レンダリング用に開発した独立型パストレーサーです。アドオンのバージョンは 6.3.2、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL、Vulkan は Rust と SPIR-V の計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
+Blender の F12 レンダリング用に開発した独立型パストレーサーです。アドオンのバージョンは 6.3.3、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL、Vulkan は Rust と SPIR-V の計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
 
 ## 導入
 
-1. Blender 4.3 の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **Astra6.3-Ultra-6.3.2-Blender-x64.zip** を指定します。
-2. 「Astra6.3 Ultra」にチェックを入れます。レンダープロパティの「レンダーエンジン」で **Astra6.3 Ultra** を選びます。
+旧版 Astra6.3 Ultra をお使いの方は、先に旧版を無効にし、Blender を再起動してください。新しいモジュール名は `blender_fast_render` です。既存の .blend のため、内部エンジン ID `ASTRA_ULTRA` と設定の保存先 `Scene.astra` は維持しました。同時に有効化できません。
+
+1. Blender 4.3 の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **blender-fast-render-6.3.3-Blender-x64.zip** を指定します。
+2. 「blender-fast-render」にチェックを入れます。レンダープロパティの「レンダーエンジン」で **blender-fast-render** を選びます。
 3. 最初は **CPU** を選び、カメラとライトを置いたシーンで F12 を押します。付属のカメラ作例は未導入時にも開けるよう、保存時のエンジンを Cycles にしています。ファイルを開いた後で切り替えてください。
 4. OpenGL を試す場合は **OpenGL → Check device** で実装名とバージョンを確認します。**Software CPU** と表示された場合はソフトウェア描画です。大きなシーンでメモリー不足になった場合は CPU を選択してください。
 5. 対応する NVIDIA GPU では **NVIDIA RTX · Vulkan**、その他の対応機器では **Vulkan · Ray Query** を選び、**Check device** で確認します。**RTX + DLSS SR · Optional** は開発用アダプターを別途用意した場合に限ります。
@@ -24,14 +26,22 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 
 **Allow CPU fallback** は初期状態でオフです。使えない方式でレンダリングすると理由を表示して停止します。オンにした場合は警告後に CPU で実行します。OpenGL や汎用 Vulkan のドライバーがソフトウェア実装の場合は、実装名を表示してその方式で描画します。[OpenGL の仕様](docs/GL.md) と [NVIDIA の条件](docs/NVIDIA.md) に詳細があります。
 
-## 速度を優先する場合
+## 画質を保って繰り返し描く
 
-レンダープロパティで **CPU → CPU Sampling → Adaptive + Filter** を選んでください。まずは Max Samples 32、Minimum Samples 4、Noise Threshold 0.24、Reuse CPU BVH オンで試せます。暗部やガラスの明るさ、細い反射が変わるため、仕上げには Fixed でも確認してください。高速化の実測値と検証方法は [CPU 速度試験](docs/SPEED.md) にあります。
+**CPU → CPU Sampling → Fixed** で **Incremental CPU** と **Reuse CPU BVH** をオンにします。3 項目とも初期設定です。色を変えると、前回その材質に直接または反射・屈折などで当たった画素を、指定サンプル数で計算し直します。サンプル数を増やす場合は途中の和から再開します。初回と再計算時の違い、メモリー、計測手順は [差分レンダリングの検証](docs/EXACT.md) にまとめました。
+
+## 色が白や灰色になる場合
+
+1. **Color Source → Material** でシェーダーの色を使います。RGB、Value、Mix、MixRGB、Object Info の Color、カラー属性、定数の Color Ramp と Invert、対応する画像テクスチャの接続を読み取ります。
+2. ビューポート表示で色を指定した場合は、マテリアルの色なら **Viewport**、オブジェクトの色なら **Object** を選びます。どちらも表示色を使う簡易マテリアルです。Solid 表示のランダム色には対応しません。
+3. 書き出した画像だけが白黒なら、出力プロパティのカラーを **RGB** または **RGBA** にします。B&W のときはレンダーパネルに警告を出します。完全に白く飛ぶときはライト強度と露出も確認してください。
 
 ## 設定
 
 | 項目 | 初期値 | 使い方 |
 |---|---:|---|
+| Color Source | Material | シェーダー、マテリアル表示色、オブジェクト表示色を選択 |
+| Incremental CPU | オン | Fixed で同じ入力のサンプルを再利用。保持できるのは概算 256 MiB までの 1 枚 |
 | CPU Sampling | Fixed | 全画素を固定回数計算。Adaptive は画素ごとに早期終了。Adaptive + Filter はさらに輪郭を考慮したノイズ低減を実施 |
 | Minimum Samples | 4 | 早期終了までの最小試行数。明るさが不安定なときは増やす |
 | Noise Threshold | 0.24 | 小さくすると試行を続ける画素が増える |
@@ -48,7 +58,7 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 
 - 透視・平行投影カメラ、評価済みメッシュ、モディファイア、三角形に変換できるカーブや文字、インスタンス、面ごとのマテリアル、スムーズ法線。各フレームでシーンを再取得します。
 - Principled BSDF の基本色、金属度、粗さ、IOR、放射、透過の近似。Diffuse、Glass、Emission の一部に対応します。表面反射は GGX、ガラスは理想屈折で近似します。透明材質も影の判定では光を遮ります。
-- Image Texture の Color を Principled の Base Color へ直接接続できます。アクティブなレンダー UV、平面投影、繰り返し、バイリニア補間に限定します。静止画像または生成画像を使用し、合計 16,777,216 テクセルまで。画像アルファ、ミップマップ、UDIM、任意の色空間変換は未対応です。
+- 画像は平面投影、繰り返し、バイリニア補間、UV と定数の Point マッピングに対応。基本色の計算で使える空間入力は画像かカラー属性 1 つです。属性は頂点または面コーナーの色で、三角形あたり 4 テクセル相当を使います。静止画像または生成画像を使用し、合計 16,777,216 テクセルまで。画像アルファ、ミップマップ、UDIM、任意の色空間変換は未対応です。
 - 点光源、太陽、矩形・正方形の面光源、一定色のワールド。光源半径と太陽の角度は無視し、スポットは点、円盤は矩形で近似します。発光メッシュは光線が当たったときに寄与します。
 - 出力はシーンリニアの Combined RGBA です。Blender のカラー管理と画像保存機能を使用します。CPU の Adaptive + Filter だけが空間フィルターを使用します。低サンプルの光沢面、集光、暗い間接光には明るい点状ノイズが残る場合があります。
 
@@ -62,4 +72,4 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 
 ## ライセンス
 
-ソース版の `optional/ngx` にある独自の接続コードには MIT ライセンスを適用します。その他の Astra のオリジナルコードは **GPL-3.0-or-later** です。本文は [LICENSE](LICENSE) にあります。[Blender の拡張機能ライセンス](https://docs.blender.org/manual/en/4.2/advanced/extensions/licenses.html)を参考にしました。Rust の標準ライブラリなどの告知は配布版の `astra_ultra/licenses/` にあります。[Rust のライセンス方針](https://rust-lang.org/policies/licenses/)も参照してください。Blender 本体、NVIDIA SDK、ドライバーは配布物に含みません。Blender Foundation および NVIDIA とは独立した開発です。
+ソース版の `optional/ngx` にある独自の接続コードには MIT ライセンスを適用します。その他の blender-fast-render のオリジナルコードは **GPL-3.0-or-later** です。本文は [LICENSE](LICENSE) にあります。[Blender の拡張機能ライセンス](https://docs.blender.org/manual/en/4.2/advanced/extensions/licenses.html)を参考にしました。Rust の標準ライブラリなどの告知は配布版の `blender_fast_render/licenses/` にあります。[Rust のライセンス方針](https://rust-lang.org/policies/licenses/)も参照してください。Blender 本体、NVIDIA SDK、ドライバーは配布物に含みません。Blender Foundation および NVIDIA とは独立した開発です。

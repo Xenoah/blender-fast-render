@@ -7,17 +7,17 @@ import numpy as np
 
 package = Path(sys.argv[sys.argv.index('--') + 1]).resolve()
 assert package.is_file()
-module = 'astra_ultra'
+module = 'blender_fast_render'
 op = bpy.ops.preferences
 assert 'FINISHED' in op.addon_install(filepath=str(package), overwrite=True)
 assert 'FINISHED' in op.addon_enable(module=module)
-import astra_ultra
-from astra_ultra import engine, cpu
-print("Installed at", astra_ultra.__file__)
-assert Path(astra_ultra.__file__).resolve().parent.parent in [
+import blender_fast_render
+from blender_fast_render import engine, cpu
+print("Installed at", blender_fast_render.__file__)
+assert Path(blender_fast_render.__file__).resolve().parent.parent in [
     Path(s).resolve() for s in bpy.utils.script_paths(subdir='addons')]
 assert bpy.context.scene.astra.device == 'CPU'
-assert cpu.library().astra_version() == 0x06030201
+assert cpu.library().astra_version() == 0x06030301
 assert 'FINISHED' in op.addon_disable(module=module)
 assert not hasattr(bpy.types.Scene, 'astra')
 assert 'FINISHED' in op.addon_enable(module=module)

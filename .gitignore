@@ -1,10 +1,10 @@
 /native/target/
-/astra_ultra/bin/
+/blender_fast_render/bin/
 __pycache__/
 *.pyc
 /dist/
 /results/
 *.blend1
 
-/astra_ultra/licenses/
+/blender_fast_render/licenses/
 /.win-tools/

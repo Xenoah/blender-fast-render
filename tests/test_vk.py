@@ -10,7 +10,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent), str(HERE)]
-from astra_ultra import cpu, gl, vulkan
+from blender_fast_render import cpu, gl, vulkan
 from test_gl import scene, triangle
 
 # Both dimensions cross 64-pixel tiles. Width also crosses a 128-pixel tile.

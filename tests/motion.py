@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Sequence test with optional --vulkan and --reference flags after the output directory. Run from the source root with the add-on installed.
 
-blender -b --factory-startup -t 4 --addons astra_ultra --python-exit-code 1 \
+blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 \
     -P tests/motion.py -- ./motion
 """
 import json
