@@ -1,4 +1,4 @@
-# 6.3.4　ひつじの色とライブプレビュー
+# 1.0.0　ひつじの色とライブプレビュー
 
 ## 操作
 
@@ -11,7 +11,7 @@
 
 ## 計算範囲
 
-6.3.3 は複数のシェーダーを接続した材質を定数に置き換えることがあり、オブジェクトごとの色と発光を失っていました。6.3.4 はグループの入出力と Add Shader、Mix Shader の対応する枝をたどります。CPU の F12 とプレビューは、対応する視線依存の色、法線、視点、カメラ深度、市松模様、Color Ramp の一部、Light Path の Is Camera Ray、背景の色を光線ごとに計算します。対応する拡散材質で余分な鏡面反射を抑え、グラデーション背景の拡散レイ可視性も参照します。式は 1 本あたり 96 命令までです。全てのノード、シェーダー混合や Cycles の散乱モデルは再現できません。GPU の F12 では視線依存の色が近似になるため、該当ノードを検出すると警告を出します。
+6.3.3 は複数のシェーダーを接続した材質を定数に置き換えることがあり、オブジェクトごとの色と発光を失っていました。1.0.0 はグループの入出力と Add Shader、Mix Shader の対応する枝をたどります。CPU の F12 とプレビューは、対応する視線依存の色、法線、視点、カメラ深度、市松模様、Color Ramp の一部、Light Path の Is Camera Ray、背景の色を光線ごとに計算します。対応する拡散材質で余分な鏡面反射を抑え、グラデーション背景の拡散レイ可視性も参照します。式は 1 本あたり 96 命令までです。全てのノード、シェーダー混合や Cycles の散乱モデルは再現できません。GPU の F12 では視線依存の色が近似になるため、該当ノードを検出すると警告を出します。
 
 プレビューは最終描画デバイスにかかわらず CPU で計算し、Blender の GPU API で画像を表示します。各ビューポートで Rust スレッドがシーンと BVH を保持します。視点操作中の長辺は最大 224 ピクセルです。操作が止まると指定サイズで 1 サンプルから計算します。カメラ行列だけの変更は BVH を作り直しません。シーンやフレームの変更によるデータ取り込みは Blender 側で行います。複雑なシーンの読み込みや BVH 作成中の終了に待ち時間があり、一定の FPS やタイムラインの等速再生は保証しません。複数のビューではビューごとのメモリーと CPU が必要です。標準の sRGB 表示を基準に露出とガンマを近似します。AgX、Look、カスタム OCIO、コンポジターやビューポート用モディファイアの違いで最終画像と見え方が異なる場合があります。
 
@@ -20,7 +20,7 @@
 ソース ZIP のルートで、テスト専用の新しい Blender 設定を使います。以下の UI テストはタイマーで操作し、最後に保存せずに Blender を終了します。通常の作業セッションでは実行しないでください。元の作例、音源、Blender 本体は付属しません。パスは実際のファイルに置き換えてください。
 
 ```bash
-blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-6.3.4-Blender-x64.zip
+blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-1.0.0-Blender-x64.zip
 blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/test_color_groups.py -- /tmp/groups --gpu
 blender --factory-startup --disable-autoexec -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/test_viewport.py -- /tmp/viewport
 python3 tests/test_viewport.py --check /tmp/viewport

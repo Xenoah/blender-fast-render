@@ -1,12 +1,14 @@
 # blender-fast-render
 
-Blender の F12 レンダリングとライブプレビューに対応した独立型パストレーサーです。アドオンのバージョンは 6.3.4、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL、Vulkan は Rust と SPIR-V の計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
+Blender の F12 レンダリングとライブプレビューに対応した独立型パストレーサーです。アドオンのバージョンは 1.0.0、エンジン ID は `ASTRA_ULTRA` です。CPU は Rust、OpenGL は GLSL、Vulkan は Rust と SPIR-V の計算シェーダーで描画します。Cycles は比較試験にのみ使用します。
+
+[v1.0.0 リリースノート](docs/RELEASE-v1.0.0.md)　先行配布版 6.3.4 の機能を維持しています。バージョン番号が小さくなるため、手動で更新してください。
 
 ## 導入
 
 旧版 blender-fast-render または Astra6.3 Ultra をお使いの方は、先に旧版を無効にし、Blender を再起動してください。新しいモジュール名は `blender_fast_render` です。既存の .blend のため、内部エンジン ID `ASTRA_ULTRA` と設定の保存先 `Scene.astra` は維持しました。同時に有効化できません。
 
-1. Blender 4.3 以降の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **blender-fast-render-6.3.4-Blender-x64.zip** を指定します。
+1. Blender 4.3 以降の「編集 → プリファレンス → アドオン」を開きます。右上のメニューから「ディスクからインストール」を選び、展開せずに **blender-fast-render-1.0.0-Blender-x64.zip** を指定します。
 2. 「blender-fast-render」にチェックを入れます。レンダープロパティの「レンダーエンジン」で **blender-fast-render** を選びます。
 3. 最初は **CPU** を選び、カメラとライトを置いたシーンで F12 を押します。既存ファイルは開いた後でエンジンを切り替えてください。
 4. OpenGL を試す場合は **OpenGL → Check device** で実装名とバージョンを確認します。**Software CPU** と表示された場合はソフトウェア描画です。大きなシーンでメモリー不足になった場合は CPU を選択してください。
@@ -38,7 +40,7 @@ Blender の[従来型アドオンのインストール手順](https://docs.blend
 
 ## 色が白や灰色になる場合
 
-6.3.4 ではノードグループや Add Shader、Mix Shader の入力をたどります。ひつじのようにオブジェクト色に光沢の発光を足す作例では **CPU** と **Material** を選択してください。CPU では一部の法線・視線・カメラ距離・市松模様・背景色の計算を光線ごとに行います。GPU の最終描画ではこれらの色を近似し、警告します。
+1.0.0 ではノードグループや Add Shader、Mix Shader の入力をたどります。ひつじのようにオブジェクト色に光沢の発光を足す作例では **CPU** と **Material** を選択してください。CPU では一部の法線・視線・カメラ距離・市松模様・背景色の計算を光線ごとに行います。GPU の最終描画ではこれらの色を近似し、警告します。
 
 1. **Color Source → Material** でシェーダーの色を使います。RGB、Value、Mix、MixRGB、Object Info の Color、カラー属性、定数の Color Ramp と Invert、対応する画像テクスチャの接続を読み取ります。
 2. ビューポート表示で色を指定した場合は、マテリアルの色なら **Viewport**、オブジェクトの色なら **Object** を選びます。どちらも表示色を使う簡易マテリアルです。Solid 表示のランダム色には対応しません。

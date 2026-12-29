@@ -18,8 +18,8 @@ def library():
         raise RuntimeError("blender-fast-render requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x06030401:
-        raise RuntimeError("Mismatched blender-fast-render library. Reinstall the complete Blender add-on")
+    if dll.astra_version() != 0x01000001:
+        raise RuntimeError("Mismatched blender-fast-render library. Restart Blender and install the complete v1.0.0 ZIP")
     return dll
 
 

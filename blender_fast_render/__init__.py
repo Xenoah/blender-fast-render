@@ -2,10 +2,10 @@
 bl_info = {
     "name": "blender-fast-render",
     "author": "blender-fast-render contributors",
-    "version": (6, 3, 4),
+    "version": (1, 0, 0),
     "blender": (4, 3, 0),
     "location": "Render Properties > Render Engine > blender-fast-render",
-    "description": "CPU live viewport and Rust, OpenGL or Vulkan KHR path tracing for final frames",
+    "description": "Progressive CPU preview and Rust CPU, OpenGL or Vulkan ray-query rendering for Blender",
     "category": "Render",
 }
 

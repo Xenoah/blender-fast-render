@@ -1,4 +1,4 @@
-# blender-fast-render 6.3.4　色と差分レンダリング
+# blender-fast-render 1.0.0　色と差分レンダリング
 
 ## どの画素を再計算するか
 
@@ -16,7 +16,7 @@ CPU の Fixed 専用です。毎回 Blender の評価済みシーンを再取得
 
 ## 旧版の差分テストを再実行する
 
-6.3.4 のひつじの計測とライブプレビュー検証は [LIVE.md](LIVE.md) を参照してください。以下は 6.3.3 で行った Pelagos テスト用の手順で、今回の測定データ ZIP には含まれません。
+1.0.0 のひつじの計測とライブプレビュー検証は [LIVE.md](LIVE.md) を参照してください。以下は 6.3.3 で行った Pelagos テスト用の手順で、今回の測定データ ZIP には含まれません。
 
 Linux のコマンド例です。ソースのルートから実行します。Blender 4.3.2 と、Python 側の NumPy、OpenEXR 3.3 以上が必要です。新旧の各アドオンを別々の Blender プロファイルにインストールしてください。旧版のソースは Git タグ v6.3.2 です。
 
@@ -24,7 +24,7 @@ Linux のコマンド例です。ソースのルートから実行します。Bl
 export BLENDER_USER_SCRIPTS=/path/to/new/scripts
 export BLENDER_USER_CONFIG=/path/to/new/config
 mkdir -p "$BLENDER_USER_SCRIPTS/addons" "$BLENDER_USER_CONFIG"
-blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-6.3.4-Blender-x64.zip
+blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-1.0.0-Blender-x64.zip
 blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/test_incremental.py
 bash tests/run_exact.sh /path/to/new-results /path/to/old /path/to/new
 ```

@@ -40,7 +40,7 @@ python3 scripts/package.py
 この操作で `dist/` にアドオン ZIP を作ります。ソース版には現在のコードのほか、作成時点の履歴を復元できる Git bundle があります。
 
 ```sh
-git clone blender-fast-render-6.3.4.bundle blender-fast-render-history
+git clone blender-fast-render-1.0.0.bundle blender-fast-render-history
 git -C blender-fast-render-history fsck --full
 ```
 
@@ -52,7 +52,7 @@ git -C blender-fast-render-history fsck --full
 export BLENDER_USER_SCRIPTS="$PWD/test-profile/scripts"
 export BLENDER_USER_CONFIG="$PWD/test-profile/config"
 mkdir -p "$BLENDER_USER_SCRIPTS/addons" "$BLENDER_USER_CONFIG"
-blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-6.3.4-Blender-x64.zip
+blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/install.py -- dist/blender-fast-render-1.0.0-Blender-x64.zip
 blender -b --factory-startup -t 4 --python-exit-code 1 -P tests/test_gl.py
 blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/texture.py -- --gl --out results/texture
 blender -b --factory-startup -t 4 --addons blender_fast_render --python-exit-code 1 -P tests/motion.py -- results/motion
@@ -77,9 +77,9 @@ python3 tests/analyze.py results
 
 時間は Blender のレンダー演算子の所要時間で、シーンの評価、データ変換、BVH 構築、積算、結果書き込みを含みます。プロセス起動と画像ファイル保存は含みません。初回と交互実行の中央値を別々に記録します。シード固定は速度の反復測定のためです。参照画像は別シードの Cycles CPU 128 spp とし、[シーンリニアの OpenEXR](https://docs.blender.org/manual/en/4.1/render/color_management.html) で誤差を測ります。Cycles 8 spp 以下の RGB RMSE と同等以上の輝度 SSIM を共に満たした Astra の設定から、最短の実測中央値を選びます。これはこのシーンでの指標上の判定で、材質の完全互換や他のシーンでの同等画質を保証しません。
 
-## 6.3.4 の確認
+## 1.0.0 の確認
 
-CPU ネイティブ ABI は `0x06030401` です。設定 16 番目のビット 0 が BVH、ビット 1 がサンプルの再利用を表します。旧バージョンと混在させずに更新してください。現在の操作方法とコマンドは [差分描画・色の回帰試験](EXACT.md) にあります。
+CPU ネイティブ ABI は `0x01000001` です。設定 16 番目のビット 0 が BVH、ビット 1 がサンプルの再利用を表します。旧バージョンと混在させずに更新してください。現在の操作方法とコマンドは [差分描画・色の回帰試験](EXACT.md) にあります。
 
 ## 6.3.2 の追加測定
 

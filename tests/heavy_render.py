@@ -21,7 +21,7 @@ p.add_argument('--repeat',type=int,default=0)
 p.add_argument('--all-lights',action='store_true')
 p.add_argument('--seed',type=int,default=42)
 args=p.parse_args(sys.argv[sys.argv.index('--')+1:])
-assert cpu.library().astra_version() in (0x06030101,0x06030201,0x06030301,0x06030401)
+assert cpu.library().astra_version() in (0x06030101,0x06030201,0x06030301,0x06030401,0x01000001)
 s=bpy.context.scene
 a,r,c=s.astra,s.render,s.cycles
 assert s.camera.data.lens==50 and len(s.objects)==738

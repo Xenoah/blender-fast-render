@@ -4,7 +4,7 @@
 set -eu
 dir="${1:?New results directory containing Pelagos.blend}"
 old="${2:?6.3.2 profile path}"
-new="${3:?6.3.4 profile path}"
+new="${3:?1.0.0 profile path}"
 test -f "$dir/Pelagos.blend"
 test ! -e "$dir/logs"
 mkdir -p "$dir/logs" "$dir/tests" "$dir/proof"

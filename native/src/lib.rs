@@ -14,7 +14,7 @@ mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x06030401
+    0x01000001
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and

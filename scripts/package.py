@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parent.parent
 src = root / "blender_fast_render"
 dist = root / "dist"
 dist.mkdir(exist_ok=True)
-out = dist / "blender-fast-render-6.3.4-Blender-x64.zip"
+out = dist / "blender-fast-render-1.0.0-Blender-x64.zip"
 files = [src / name for name in (
     "__init__.py", "engine.py", "viewport.py", "programs.py", "export.py", "cpu.py", "gl.py", "pathtrace.comp",
     "nvidia.py", "vulkan.py", "temporal.py", "dlss.py", "bin/libastra.so", "bin/astra.dll",
@@ -42,6 +42,9 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         z.write(path, "blender_fast_render/sources/" + path.relative_to(root).as_posix())
 with zipfile.ZipFile(out) as z:
     assert z.testzip() is None
+    assert "blender_fast_render/docs/RELEASE-v1.0.0.md" in z.namelist()
+    assert b'"version": (1, 0, 0)' in z.read("blender_fast_render/__init__.py")
+    assert b'version = "1.0.0"' in z.read("blender_fast_render/sources/native/Cargo.toml")
     assert z.read("blender_fast_render/bin/astra.dll")[:2] == b"MZ"
     assert z.read("blender_fast_render/bin/libastra.so")[:4] == b"\x7fELF"
     print(out, len(z.namelist()), out.stat().st_size)

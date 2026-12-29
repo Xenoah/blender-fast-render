@@ -16,8 +16,9 @@ from blender_fast_render import engine, cpu
 print("Installed at", blender_fast_render.__file__)
 assert Path(blender_fast_render.__file__).resolve().parent.parent in [
     Path(s).resolve() for s in bpy.utils.script_paths(subdir='addons')]
+assert blender_fast_render.bl_info['version'] == (1, 0, 0)
 assert bpy.context.scene.astra.device == 'CPU'
-assert cpu.library().astra_version() == 0x06030401
+assert cpu.library().astra_version() == 0x01000001
 assert 'FINISHED' in op.addon_disable(module=module)
 assert not hasattr(bpy.types.Scene, 'astra')
 assert 'FINISHED' in op.addon_enable(module=module)

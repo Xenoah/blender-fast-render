@@ -34,7 +34,7 @@ assert all(read(f'ui{v}/viewport.json')['status']=='passed' for v in (43,51))
 live, moved = data['records']
 q = ''
 t = ''
-for mode, name in (('old','6.3.3'), ('new','6.3.4'), ('cycles','Cycles')):
+for mode, name in (('old','6.3.3'), ('new','1.0.0'), ('cycles','Cycles')):
     r = rows[mode]
     q += f"""<tr><th>{name}</th><td>{rate(r['clipped_white_pct'])}</td>
 <td>{rate(r['colorful_pct'])}</td><td>{r['rgb_rmse']:.5f}</td>
@@ -46,7 +46,7 @@ for mode, name in (('old','6.3.3'), ('new','6.3.4'), ('cycles','Cycles')):
 delta = comparison['reduction_pct_vs_cycles']
 html = f'''<!doctype html><html lang="ja"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>blender-fast-render 6.3.4　ひつじの色とプレビュー</title>
+<title>blender-fast-render 1.0.0　ひつじの色とプレビュー</title>
 <style>
 *{{box-sizing:border-box}}body{{margin:0;background:#f3f4f8;color:#162137;font:16px/1.85 system-ui,sans-serif}}
 main{{width:min(1100px,93%);margin:auto}}header,footer{{display:flex;justify-content:space-between;gap:1rem;flex-wrap:wrap;padding:24px 0;border-bottom:1px solid #c9cddc}}
@@ -59,10 +59,10 @@ td,th{{padding:.6em .85em;border-bottom:1px solid #d9dce7}}thead{{color:white;ba
 th:first-child{{text-align:left}}tbody tr:hover{{background:#f6f5ff}}
 footer{{margin:3em 0 2em;color:#485470;border-top:1px solid #c9cddc;border-bottom:none}}
 small{{font-size:14px;color:#455272}}@media(max-width:680px){{.grid{{grid-template-columns:1fr}}}}
-</style><main><header><b>blender-fast-render　6.3.4</b><span>Blender 5.1.0　/　Linux x86-64　/　CPU</span></header>
+</style><main><header><b>blender-fast-render　1.0.0</b><span>Blender 5.1.0　/　Linux x86-64　/　CPU</span></header>
 <h1>「ひつじの おとしもの」174 フレーム</h1>
 <p>旧版でほぼ白くなっていた材質を修正しました。オブジェクトごとの色を読み、法線や視線で変わる発光と拡散色を別々に計算します。背景のグラデーションと、床の市松模様にも対応しました。下の画像は同じ .blend、同じカメラの実出力です。</p>
-{figure('proof/new.png','6.3.4　CPU / Material　960 × 720　16 サンプル　3 バウンス')}
+{figure('proof/new.png','1.0.0　CPU / Material　960 × 720　16 サンプル　3 バウンス')}
 <div class="grid" style="margin-top:1em">{figure('proof/old.png','6.3.3　旧版での再現')}{figure('proof/cycles.png','Cycles CPU　16 サンプル')}</div>
 <h2>操作しながら確認する</h2>
 <p>レンダープロパティで <strong>Live Preview · CPU</strong> を押すか、3D ビューで <strong>Z → レンダー</strong> を選びます。F12 の設定とプレビューの設定は独立しています。動かすと長辺最大 224 ピクセルで表示し、止めると指定のサイズで描き込みます。</p>
@@ -79,5 +79,5 @@ small{{font-size:14px;color:#455272}}@media(max-width:680px){{.grid{{grid-templa
 <small>AMD EPYC 9V74、CPU 割り当て 4 コア相当、4 スレッド、289,034 三角形。どちらも 16 サンプル、最大 3 バウンス。Incremental CPU、適応サンプリング、デノイズはオフ。Blender の render オペレーターを計測し、シーン変換から結果の受け渡しを含め、起動とファイル保存を除きました。形状の再利用は有効です。</small>
 <h2>検証範囲</h2>
 <p>Linux の Blender 4.3.2 と 5.1.0 で ZIP 導入、色変更、拡大、移動、平行投影、連続操作、表示の再開を確認しました。プレビューは CPU 専用で、Standard 以外の色管理やコンポジットは F12 と異なる場合があります。Windows は DLL のクロスビルドと静的検査までです。物理 GPU と DLSS の実行は未検証です。視線に依存する色の再現には CPU と Material を選びます。</p>
-<footer><span>blender-fast-render　/　6.3.4</span><span>測定方法はソースの docs/LIVE.md に記載</span></footer></main></html>'''
+<footer><span>blender-fast-render　/　1.0.0</span><span>測定方法はソースの docs/LIVE.md に記載</span></footer></main></html>'''
 report.write_text(html, encoding='utf8')

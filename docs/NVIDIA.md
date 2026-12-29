@@ -1,6 +1,6 @@
 # NVIDIA RTX と DLSS の対応状況
 
-6.3.2 の **NVIDIA RTX · Vulkan** は KHR Ray Query を使ってフル解像度で描画します。実装は汎用 Vulkan 経路と共通で、RTX 選択時には NVIDIA ベンダー ID、CPU 以外の種別、製品名中の RTX、必要な Vulkan 機能を要求します。対応する製品でも名前が異なる場合は検出しないことがあります。OpenGL は別の実装です。[Vulkan の動作条件と制限](VULKAN.md)を参照してください。
+1.0.0 の **NVIDIA RTX · Vulkan** は KHR Ray Query を使ってフル解像度で描画します。実装は汎用 Vulkan 経路と共通で、RTX 選択時には NVIDIA ベンダー ID、CPU 以外の種別、製品名中の RTX、必要な Vulkan 機能を要求します。対応する製品でも名前が異なる場合は検出しないことがあります。OpenGL は別の実装です。[Vulkan の動作条件と制限](VULKAN.md)を参照してください。
 
 NVIDIA ドライバーが Vulkan の交差判定をどのように実行するかはデバイスに依存します。今回はソフトウェア Vulkan 上の描画と RTX 選択時の拒否まで検証しました。物理 RTX、RT コアの使用、速度、Windows 実行は未検証です。[同じ RTX での Cycles OptiX 比較手順](VK_BENCH.md)をソース版に付属します。GPU の識別子が一致しない場合は比較を中止します。
 

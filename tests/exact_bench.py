@@ -12,7 +12,7 @@ if mode=='prior':
     import astra_ultra as addon
 else:
     import blender_fast_render as addon
-assert addon.bl_info['version']==((6,3,2) if mode=='prior' else (6,3,4))
+assert addon.bl_info['version']==((6,3,2) if mode=='prior' else (1,0,0))
 root=Path(dest)
 root.mkdir(parents=True,exist_ok=True)
 helper=runpy.run_path(str(Path(__file__).with_name('bench.py')))
