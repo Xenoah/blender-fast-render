@@ -1,0 +1,3 @@
+cefe35920220b8f205c75c2288c9f3119b037878bfffea55d3a52a2e6b7b567d  blender-fast-render-1.0.0-Blender-x64.zip
+2fc9b606cf33c74f42a7b8ece1f242606bf4414cbd26f495680d5dda8fbc752e  blender-fast-render-1.0.0-Release-Notes.md
+dd2cfefbc87f3b29a9b31b2d14aec54bbdd5fdb81b1c116a839da6b25aa7a687  blender-fast-render-1.0.0-Source-Git.zip

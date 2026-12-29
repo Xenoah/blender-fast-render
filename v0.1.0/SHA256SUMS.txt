@@ -1,0 +1,2 @@
+2f1d94da2cc9067ce4e50bf7ebfd36a563b21705eb9299f05066def9e121e325  Astra6.3-Ultra-Blender-x64.zip
+24dc9f2305a5ac0bc9cf02e761e89fb9c73ec85d5b2bbba2553b5ba54f0e98f1  Astra6.3-Ultra-Source-Git.zip
