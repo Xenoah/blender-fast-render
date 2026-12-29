@@ -5,18 +5,27 @@ from mathutils import Euler, Vector
 import numpy as np
 
 
-def _shader(datablock, output):
-    if not datablock or not datablock.use_nodes or not datablock.node_tree:
+_APPROXIMATIONS={
+    'Geometry-dependent colors use a neutral angular approximation',
+    'Light Path uses a camera-ray approximation',
+    'Camera depth effects use the near-field color',
+    'Procedural checker uses its average color',
+}
+
+
+def _surface(datablock, output):
+    tree=getattr(datablock,'node_tree',None)
+    if not tree or not getattr(datablock,'use_nodes',True):
         return None
-    tree = datablock.node_tree
-    active = next((n for n in tree.nodes if n.type == output and n.is_active_output), None)
-    if active and active.inputs['Surface'].is_linked:
-        try:
-            socket=_source(active.inputs['Surface'])
-            return socket.node if socket else None
-        except ValueError:
-            return None
-    return None
+    # A file may have separate Cycles and Eevee output nodes.
+    get_output=getattr(tree,'get_output_node',None)
+    if get_output:
+        for target in ('ALL','CYCLES','EEVEE'):
+            n=get_output(target)
+            if n and n.type==output and n.inputs['Surface'].is_linked:
+                return n.inputs['Surface']
+    active=next((n for n in tree.nodes if n.type==output and n.is_active_output),None)
+    return active.inputs['Surface'] if active and active.inputs['Surface'].is_linked else None
 
 
 class _Textures:
@@ -76,7 +85,7 @@ class _Textures:
         return self.parts[0] if len(self.parts)==1 else np.concatenate(self.parts)
 
 
-def _base_map(node,context):
+def _base_map(node,context,groups):
     if not context.uv_name:
         raise ValueError('Missing render UV map')
     if node.projection != 'FLAT' or node.extension != 'REPEAT':
@@ -84,16 +93,16 @@ def _base_map(node,context):
     if node.interpolation != 'Linear':
         context.warnings.add('Image textures use bilinear filtering')
     uv_name=context.uv_name
-    source=_source(node.inputs['Vector'])
+    source,groups=_resolve(node.inputs['Vector'],groups)
     mapping=None
-    if source and source.node.type=='MAPPING':
+    if source.is_output and source.node.type=='MAPPING':
         mapping=source.node
         if mapping.vector_type!='POINT' or any(i.is_linked for i in mapping.inputs[1:]):
             raise ValueError('Image Mapping requires constant Point settings')
-        source=_source(mapping.inputs['Vector'])
-        if not source:
+        source,groups=_resolve(mapping.inputs['Vector'],groups)
+        if not source.is_output:
             raise ValueError('Image Mapping requires UV input')
-    if source:
+    if source.is_output:
         uv=source.node
         if (uv.type not in {'UVMAP','TEX_COORD'} or source.name!='UV'
                 or getattr(uv,'from_instancer',False)):
@@ -118,25 +127,44 @@ def _base_map(node,context):
     return context.textures.read(node.image)
 
 
-def _source(socket):
-    """Follow reroutes and muted pass-through links with a finite depth limit."""
-    for _ in range(32):
+def _port(sockets,identifier):
+    # UI names can be repeated, translated, or renamed by the artist.
+    found=next((s for s in sockets if s.identifier==identifier),None)
+    if found is None:
+        raise ValueError('Missing shader group port')
+    return found
+
+
+def _resolve(socket,groups=()):
+    """Return a source output or the actual unlinked input and its instance stack."""
+    for _ in range(64):
         if not socket.is_linked:
-            return None
+            return socket,groups
         link=socket.links[0]
         if not link.is_valid or link.is_muted:
-            return None
-        n=link.from_node
+            return socket,groups
+        n,output=link.from_node,link.from_socket
         if n.type=='REROUTE':
             socket=n.inputs[0]
         elif n.mute:
-            wire=next((w for w in n.internal_links if w.to_socket==link.from_socket),None)
+            wire=next((w for w in n.internal_links if w.to_socket==output),None)
             if not wire:
                 raise ValueError('Unsupported muted shader node')
             socket=wire.from_socket
+        elif n.type=='GROUP':
+            tree=n.node_tree
+            active=tree and next((node for node in tree.nodes
+                                  if node.type=='GROUP_OUTPUT' and node.is_active_output),None)
+            if not active or len(groups)>=32:
+                raise ValueError('Unavailable or deeply nested shader group')
+            groups=groups+(n,)
+            socket=_port(active.inputs,output.identifier)
+        elif n.type=='GROUP_INPUT' and groups:
+            socket=_port(groups[-1].inputs,output.identifier)
+            groups=groups[:-1]
         else:
-            return link.from_socket
-    raise ValueError('Node reroute depth limit')
+            return output,groups
+    raise ValueError('Shader group or reroute depth limit')
 
 
 class _ColorInputs:
@@ -158,44 +186,104 @@ class _ColorInputs:
         self.attr_uv=None
         self.budget=100
 
-    def linked(self,socket):
+    def linked(self,socket,groups=()):
         self.budget-=1
         if self.budget<0:
             raise ValueError('Color graph evaluation limit')
-        return _source(socket)
+        return _resolve(socket,groups)
 
-    def scalar(self,socket):
-        output=self.linked(socket)
-        if output is None:
-            return socket.default_value
+    def vector(self,socket,groups):
+        output,groups=self.linked(socket,groups)
+        if not output.is_output:
+            return np.asarray(output.default_value[:3],np.float64)
+        node=output.node
+        if node.type=='NEW_GEOMETRY' and output.name in {'Normal','Incoming','True Normal'}:
+            # This material table is shared by all rays. A zero dot product
+            # preserves the constant term in normal-dependent tint formulas.
+            self.warnings.add('Geometry-dependent colors use a neutral angular approximation')
+            return np.zeros(3,np.float64)
+        if node.type=='VECT_MATH' and node.operation=='REFLECT':
+            v=self.vector(node.inputs[0],groups)
+            n=self.vector(node.inputs[1],groups)
+            return v-2.*np.dot(n,v)*n/max(1.e-20,np.dot(n,n))
+        raise ValueError(f'Unsupported {node.type} vector input')
+
+    def scalar(self,socket,groups=()):
+        output,groups=self.linked(socket,groups)
+        if not output.is_output:
+            if output.type=='RGBA':
+                return sum(c*w for c,w in zip(output.default_value,(.2126,.7152,.0722)))
+            return float(output.default_value)
+        return self._scalar_output(output,groups)
+
+    def _scalar_output(self,output,groups):
         node=output.node
         if node.type=='VALUE':
             return output.default_value
         if node.type=='OBJECT_INFO' and output.name=='Alpha' and self.obj is not None:
             self.dynamic=True
             return self.obj.color[3]
-        raise ValueError(f'Unsupported {node.type} → {socket.name}')
+        if node.type=='LIGHT_PATH' and output.name=='Is Camera Ray':
+            self.warnings.add('Light Path uses a camera-ray approximation')
+            return 1.
+        if node.type=='CAMERA' and output.name=='View Z Depth':
+            self.warnings.add('Camera depth effects use the near-field color')
+            return 0.
+        if node.type=='VECT_MATH' and node.operation=='DOT_PRODUCT':
+            return float(np.dot(self.vector(node.inputs[0],groups),self.vector(node.inputs[1],groups)))
+        if node.type=='MATH':
+            operation=node.operation
+            a=self.scalar(node.inputs[0],groups)
+            b=self.scalar(node.inputs[1],groups)
+            if operation=='MULTIPLY':
+                result=a*b
+            elif operation=='ADD':
+                result=a+b
+            elif operation=='SUBTRACT':
+                result=a-b
+            elif operation=='MAXIMUM':
+                result=max(a,b)
+            elif operation=='MINIMUM':
+                result=min(a,b)
+            elif operation=='DIVIDE':
+                result=a/b if b else 0.
+            elif operation=='POWER':
+                try:
+                    result=math.pow(a,b)
+                except (ValueError,OverflowError):
+                    result=0.
+            else:
+                raise ValueError(f'Unsupported Math operation {operation}')
+            if not math.isfinite(result) or abs(result)>1.e30:
+                raise ValueError('Non-finite scalar')
+            return min(1.,max(0.,result)) if node.use_clamp else result
+        raise ValueError(f'Unsupported scalar source {node.type}')
 
-    def color(self,socket,spatial=False):
-        output=self.linked(socket)
-        if output is None:
-            return np.array(socket.default_value[:3],np.float32)
+    def color(self,socket,spatial=False,groups=()):
+        output,groups=self.linked(socket,groups)
+        if not output.is_output:
+            if output.type=='VALUE':
+                return np.full(3,output.default_value,np.float32)
+            return np.array(output.default_value[:3],np.float32)
         n=output.node
         kind=n.type
         if kind=='RGB':
             return np.array(output.default_value[:3],np.float32)
-        if kind=='VALUE':
-            return np.full(3,output.default_value,np.float32)
+        if output.type=='VALUE':
+            return np.full(3,self._scalar_output(output,groups),np.float32)
+        if kind=='TEX_CHECKER' and output.name=='Color':
+            self.warnings.add('Procedural checker uses its average color')
+            return .5*(self.color(n.inputs[1],spatial,groups)+self.color(n.inputs[2],spatial,groups))
         if kind=='OBJECT_INFO' and output.name=='Color' and self.obj is not None:
             self.dynamic=True
             return np.array(self.obj.color[:3],np.float32)
         if kind=='VALTORGB' and output.name=='Color':
-            x=self.scalar(n.inputs['Fac'])
+            x=self.scalar(n.inputs['Fac'],groups)
             return np.array(n.color_ramp.evaluate(x)[:3],np.float32)
         if kind=='TEX_IMAGE' and output.name=='Color' and spatial:
             if self.attribute or self.image is not None:
                 raise ValueError('Only one spatial color source per material is supported')
-            pixels,_,_=_base_map(n,self)
+            pixels,_,_=_base_map(n,self,groups)
             self.image=n.image
             return pixels[:,:3]
         if kind in {'VERTEX_COLOR','ATTRIBUTE'} and output.name=='Color' and spatial:
@@ -218,15 +306,15 @@ class _ColorInputs:
                 fac,a,b=n.inputs[0],n.inputs[6],n.inputs[7]
             else:
                 fac,a,b=n.inputs[:3]
-            f=self.scalar(fac)
+            f=self.scalar(fac,groups)
             if kind=='MIX_RGB' or n.clamp_factor:
                 f=max(0.,min(1.,f))
             if f==1. and n.blend_type=='MIX':
-                return self.color(b,spatial)
-            x=self.color(a,spatial)
+                return self.color(b,spatial,groups)
+            x=self.color(a,spatial,groups)
             if not f:
                 return x
-            y=self.color(b,spatial)
+            y=self.color(b,spatial,groups)
             blend=n.blend_type
             if blend=='MULTIPLY':
                 y=x*y
@@ -241,13 +329,12 @@ class _ColorInputs:
             result=(1.-f)*x+f*y
             return np.clip(result,0.,1.) if (n.use_clamp if kind=='MIX_RGB' else n.clamp_result) else result
         if kind=='INVERT':
-            f=self.scalar(n.inputs['Fac'])
-            x=self.color(n.inputs['Color'],spatial)
+            f=self.scalar(n.inputs['Fac'],groups)
+            x=self.color(n.inputs['Color'],spatial,groups)
             return f+(1.-2.*f)*x
         raise ValueError(f'Unsupported {kind} → {socket.name}')
 
-    def base(self,socket):
-        rgb=self.color(socket,True)
+    def encode(self,rgb):
         if rgb.ndim==1:
             return rgb,0,0
         if self.image is not None:
@@ -293,69 +380,111 @@ class _ColorInputs:
         return (offset,0.,0.),w,h
 
 
+def _closure(socket, colors, rough, groups=(), depth=0):
+    """Resolve linked shaders to the supported base, metal, emit, rough, IOR, transmission."""
+    if depth>16:
+        raise ValueError('Shader branch depth limit')
+    origin,groups=colors.linked(socket,groups)
+    if not origin.is_output:
+        raise ValueError('Unconnected shader branch')
+    node=origin.node
+    kind=node.type
+    black=np.zeros(3,np.float32)
+    if kind in {'ADD_SHADER','MIX_SHADER'}:
+        mix=kind=='MIX_SHADER'
+        if mix:
+            factor=max(0.,min(1.,colors.scalar(node.inputs[0],groups)))
+        def branch(index):
+            return _closure(node.inputs[int(mix)+index],colors,rough,groups,depth+1)
+        if mix and factor in (0.,1.):
+            return branch(int(factor))
+        a,b=branch(0),branch(1)
+        # A single material slot cannot encode arbitrary BSDF combinations.
+        # Interpolate diffuse/emission energy and approximate the lobe parameters.
+        if mix or {_resolve(node.inputs[i],groups)[0].node.type for i in (0,1)}!={'BSDF_DIFFUSE','EMISSION'}:
+            colors.warnings.add('Mixed shader lobes approximated by a single material')
+        x,y=((1.-factor,factor) if mix else (1.,1.))
+        result=[left*x+right*y if i in (0,2) else (left*x+right*y)/(x+y)
+                for i,(left,right) in enumerate(zip(a,b))]
+        return tuple(result)
+    def value(key):
+        sock=node.inputs[key]
+        try:
+            return colors.scalar(sock,groups)
+        except (ValueError,RuntimeError,TypeError,AttributeError) as exc:
+            colors.warnings.add(f'{exc}. Using default {key}')
+            return sock.default_value
+    def tint(key):
+        sock=node.inputs[key]
+        try:
+            return colors.color(sock,groups=groups)
+        except (ValueError,RuntimeError,TypeError,AttributeError) as exc:
+            colors.warnings.add(f'{exc}. Omitting unsupported linked emission')
+            return np.zeros(3,np.float64)
+    if kind=='EMISSION':
+        return black,0.,np.asarray(tint('Color'),np.float64)*value('Strength'),rough,1.,0.
+    if kind not in {'BSDF_PRINCIPLED','BSDF_DIFFUSE','BSDF_GLASS','BSDF_TOON','BSDF_GLOSSY','BSDF_ANISOTROPIC','BSDF_TRANSLUCENT','BSDF_VELVET','BSDF_SHEEN'}:
+        raise ValueError(f'Unsupported {kind} surface')
+    sock=node.inputs.get('Base Color') or node.inputs.get('Color')
+    if not sock:
+        raise ValueError(f'Unsupported {kind} color')
+    base=colors.color(sock,True,groups)
+    if kind=='BSDF_PRINCIPLED':
+        emission=np.asarray(tint('Emission Color'),np.float64)*value('Emission Strength')
+        if value('Alpha') != 1.:
+            colors.warnings.add('Material alpha treated as opaque')
+        supported={'Base Color','Metallic','Roughness','IOR','Transmission Weight','Emission Color','Emission Strength','Alpha'}
+        if any(s.is_linked and s.name not in supported for s in node.inputs):
+            colors.warnings.add('Additional linked BSDF inputs ignored')
+        return base,value('Metallic'),emission,value('Roughness'),value('IOR'),value('Transmission Weight')
+    if kind=='BSDF_GLASS':
+        return base,0.,black,rough,value('IOR'),1.
+    if kind!='BSDF_DIFFUSE':
+        colors.warnings.add(f'{kind} uses an approximate reflection model')
+        if kind in {'BSDF_GLOSSY','BSDF_ANISOTROPIC'}:
+            return base,1.,black,value('Roughness'),1.,0.
+    return base,0.,black,rough,1.,0.
+
+
 def _material(mat, warnings, colors=None, source='MATERIAL'):
-    width = height = 0
-    base, metallic, rough = (0.8,) * 3, 0., .5
-    emission, ior, transmission = (0.,) * 3, 1.5, 0.
+    width=height=0
+    base, metallic, rough=(.8,)*3,0.,.5
+    emission, ior, transmission=(0.,)*3,1.5,0.
     if mat:
-        base, metallic, rough = mat.diffuse_color[:3], mat.metallic, mat.roughness
-        node = _shader(mat, 'OUTPUT_MATERIAL')
-        if node and source=='MATERIAL':
-            def value(key, color=False):
-                socket=node.inputs[key]
-                try:
-                    return colors.color(socket) if color else colors.scalar(socket)
-                except (ValueError,TypeError,RuntimeError) as exc:
-                    warnings.add(f'{exc}. Using default {key}')
-                    return socket.default_value[:3] if color else socket.default_value
-            if node.type in {'BSDF_PRINCIPLED','BSDF_DIFFUSE','BSDF_GLASS'}:
-                socket=node.inputs['Base Color' if node.type=='BSDF_PRINCIPLED' else 'Color']
-                try:
-                    base,width,height=colors.base(socket)
-                except (RuntimeError,ValueError,TypeError) as exc:
-                    base=socket.default_value[:3]
-                    # A user-chosen viewport color is more informative than a
-                    # neutral fallback on a link we couldn't evaluate.
-                    if max(base)-min(base)<1e-6 and max(mat.diffuse_color[:3])-min(mat.diffuse_color[:3])>1e-6:
-                        base=mat.diffuse_color[:3]
-                        warnings.add(f'{exc}. Using viewport material color')
-                    else:
-                        warnings.add(f'{exc}. Using constant Base Color')
-            if node.type == 'BSDF_PRINCIPLED':
-                metallic, rough, ior = value('Metallic'), value('Roughness'), value('IOR')
-                transmission = value('Transmission Weight')
-                emission = np.asarray(value('Emission Color',True),np.float64) * value('Emission Strength')
-                if value('Alpha') != 1.:
-                    warnings.add('Material alpha treated as opaque')
-                supported={'Base Color','Metallic','Roughness','IOR','Transmission Weight','Emission Color','Emission Strength','Alpha'}
-                if any(socket.is_linked and socket.name not in supported for socket in node.inputs):
-                    warnings.add('Additional linked BSDF inputs ignored')
-            elif node.type in {'BSDF_DIFFUSE', 'BSDF_GLASS', 'EMISSION'}:
-                metallic, ior = 0., 1.
-                if node.type == 'EMISSION':
-                    emission, base = np.asarray(value('Color',True),np.float64) * value('Strength'), (0.,) * 3
-                elif node.type == 'BSDF_GLASS':
-                    ior, transmission = value('IOR'), 1.
-            else:
-                warnings.add(f'{node.type} uses viewport material values')
+        base, metallic, rough=mat.diffuse_color[:3],mat.metallic,mat.roughness
+        surface=_surface(mat,'OUTPUT_MATERIAL') if source=='MATERIAL' else None
+        if surface:
+            try:
+                rgb,m,e,r,i,t=_closure(surface,colors,rough)
+                base,width,height=colors.encode(rgb)
+                metallic,emission,rough,ior,transmission=m,e,r,i,t
+            except (ValueError,RuntimeError,TypeError,AttributeError) as exc:
+                warnings.add(f'{exc}. Using viewport material values')
     if source=='OBJECT':
         base=colors.obj.color[:3]
     return (*base, metallic, *emission, rough, ior, transmission, width, height)
 
 
-def _world(world, warnings):
+def _world(world,warnings):
     if not world:
-        return (0., 0., 0.)
-    bg = _shader(world, 'OUTPUT_WORLD')
-    if bg and bg.type == 'BACKGROUND':
-        inputs=_ColorInputs(warnings)
+        return (0.,0.,0.)
+    surface=_surface(world,'OUTPUT_WORLD')
+    if surface:
         try:
-            return np.asarray(inputs.color(bg.inputs['Color']),np.float64)*inputs.scalar(bg.inputs['Strength'])
-        except (ValueError,RuntimeError,TypeError) as exc:
+            output,groups=_resolve(surface)
+            bg=output.node
+            if bg.type=='BACKGROUND':
+                inputs=_ColorInputs(warnings)
+                try:
+                    color=inputs.color(bg.inputs['Color'],groups=groups)
+                    strength=inputs.scalar(bg.inputs['Strength'],groups)
+                    return np.asarray(color,np.float64)*strength
+                except (ValueError,RuntimeError,TypeError,AttributeError) as exc:
+                    warnings.add(f'{exc}. Using constant world defaults')
+                    return np.array(bg.inputs['Color'].default_value[:3])*bg.inputs['Strength'].default_value
+            warnings.add('World uses constant viewport color')
+        except ValueError as exc:
             warnings.add(f'{exc}. Using constant world defaults')
-        return np.array(bg.inputs['Color'].default_value[:3]) * bg.inputs['Strength'].default_value
-    if bg:
-        warnings.add('World uses constant viewport color')
     return world.color[:]
 
 
@@ -516,18 +645,22 @@ def _reserve(depsgraph):
     return np.empty((count, 24), np.float32)
 
 
-def collect(depsgraph, width, height):
+def collect(depsgraph, width, height, *, camera=None):
     scene = depsgraph.scene_eval
     settings = scene.astra
     topology = None
-    if settings.device == 'DLSS':
+    if settings.device == 'DLSS' and camera is None:
         import hashlib
         topology = hashlib.blake2b(digest_size=24)
+    from .programs import Programs
     warnings = set()
-    cam = _camera(scene, width, height, warnings)
+    programs=Programs(warnings,settings.device=='CPU' or camera is not None)
+    world_warnings=set()
+    cam = _camera(scene, width, height, world_warnings) if camera is None else camera
     source=getattr(settings,'color_source','MATERIAL')
     materials = [_material(None, warnings)]
     indices = {}
+    by_color = set()
     textures = _Textures()
     cache = _MeshCache()
     uv_chunks = []
@@ -559,14 +692,28 @@ def collect(depsgraph, width, height):
                     if not m and source!='OBJECT':
                         slots.append(0)
                         continue
-                    key=(m,uv_name,tuple(obj.color[:3]) if source=='OBJECT' else None)
+                    # A compiled expression with Object Info reads the instance's
+                    # RGBA. Reuse its material row for identical input colors.
+                    key=(m,uv_name,tuple(obj.color) if source=='OBJECT' or m in by_color else None)
                     if key in indices:
                         index=indices[key]
                         textured |= bool(materials[index][10])
                     else:
                         index=len(materials)
-                        colors=_ColorInputs(warnings,textures,uv_name,obj,mesh,cache)
-                        materials.append(_material(m,warnings,colors,source))
+                        local_warnings=set()
+                        colors=_ColorInputs(local_warnings,textures,uv_name,obj,mesh,cache)
+                        materials.append(_material(m,local_warnings,colors,source))
+                        if (source=='MATERIAL' and not materials[index][10]
+                                and programs.add(index,m,obj)):
+                            graph=programs.cache[m][0]
+                            if graph.object_colors and graph.lambert and colors.attribute is None:
+                                by_color.add(m)
+                                key=(m,uv_name,tuple(obj.color))
+                                colors.dynamic=False
+                            else:
+                                colors.dynamic |= bool(graph.object_colors)
+                            local_warnings.difference_update(_APPROXIMATIONS)
+                        warnings.update(local_warnings)
                         if not colors.dynamic:
                             indices[key]=index
                         if colors.attr_uv is not None and materials[index][10]:
@@ -619,11 +766,16 @@ def collect(depsgraph, width, height):
         coords = np.zeros((ntri,6),np.float32)
         for start,uv in uv_chunks:
             coords[start:start+len(uv)] = uv
+    if programs.add(len(materials),scene.world,world=True):
+        world_warnings.difference_update(_APPROXIMATIONS)
+    warnings.update(world_warnings)
+    bytecode=programs.pack(len(materials))
     packed=textures.packed()
     material_data=np.array(materials,np.float32)
     if topology is not None:
         # Camera or mesh motion alone keeps history. Changes in exported
         # colors, texels, UVs or material assignment invalidate old radiance.
+        topology.update(bytecode)
         topology.update(material_data)
         topology.update(np.ascontiguousarray(tri[:,18]))
         topology.update(cam[16:19])
@@ -632,7 +784,7 @@ def collect(depsgraph, width, height):
             topology.update(coords)
     history = {} if topology is None else dict(topology=topology.digest(),
                                               view_layer=depsgraph.view_layer.name)
-    return dict(cam=cam, tri=tri, uv=coords, tex=packed, mat=material_data,
+    return dict(cam=cam, programs=bytecode, tri=tri, uv=coords, tex=packed, mat=material_data,
                 light=np.array(lights, np.float32).reshape(-1, 16),
                 w=width, h=height, samples=settings.samples, bounces=settings.bounces,
                 seed=settings.seed, threads=settings.threads, tile=settings.tile, **history), warnings

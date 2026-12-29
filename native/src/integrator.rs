@@ -15,7 +15,9 @@ fn fresnel(c: f32, f0: V) -> V {
     f0 + (V::ONE - f0) * (1. - c.clamp(0., 1.)).powi(5)
 }
 
+#[derive(Clone, Copy)]
 pub struct Material {
+    metal: f32,
     base: V,
     textured: bool,
     emit: V,
@@ -29,11 +31,7 @@ pub struct Material {
     p_spec: f32,
 }
 impl Material {
-    pub fn new(m: &[f32; 12]) -> Self {
-        let base = V::of(m).high(V::ZERO).low(V::ONE);
-        let metal = m[3].clamp(0., 1.);
-        let ior = m[8].clamp(1., 4.);
-        let trans = m[9].clamp(0., 1.) * (1. - metal);
+    fn components(base: V, metal: f32, ior: f32) -> (V, V, f32) {
         let r = ((ior - 1.) / (ior + 1.)).powi(2);
         let f0 = V::ONE * (r * (1. - metal)) + base * metal;
         let diff = base * ((1. - metal) * (1. - r) * INV_PI);
@@ -42,9 +40,41 @@ impl Material {
         } else {
             (f0.lum() / (f0.lum() + diff.lum() * std::f32::consts::PI)).clamp(0.1, 0.94)
         };
+        (f0, diff, p_spec)
+    }
+    // A Diffuse BSDF has no Fresnel term, including at grazing angles.
+    // components() always assigns a positive probability to the GGX lobe.
+    fn lambert(&self, base: V) -> Self {
+        let base = base.high(V::ZERO).low(V::ONE);
+        Self {
+            base,
+            diff: base * INV_PI,
+            p_spec: 0.,
+            trans: 0.,
+            ..*self
+        }
+    }
+    fn recolor(&self, base: V) -> Self {
+        let base = base.high(V::ZERO).low(V::ONE);
+        let (f0, diff, p_spec) = Self::components(base, self.metal, self.ior);
+        Self {
+            base,
+            f0,
+            diff,
+            p_spec,
+            ..*self
+        }
+    }
+    pub fn new(m: &[f32; 12]) -> Self {
+        let base = V::of(m).high(V::ZERO).low(V::ONE);
+        let metal = m[3].clamp(0., 1.);
+        let ior = m[8].clamp(1., 4.);
+        let trans = m[9].clamp(0., 1.) * (1. - metal);
+        let (f0, diff, p_spec) = Self::components(base, metal, ior);
         let alpha = m[7].clamp(0.07, 1.).powi(2);
         let alpha2 = alpha * alpha;
         Self {
+            metal,
             base,
             textured: m[10] > 0.,
             emit: V::of(&m[4..]),
@@ -143,6 +173,9 @@ impl<'a> Surface<'a> {
     #[inline]
     fn eval(&self, wi: V, c: f32) -> (V, f32) {
         let m = self.m;
+        if m.p_spec == 0. {
+            return (m.diff * c, c * INV_PI);
+        }
         let h = (self.wo + wi).unit();
         let nh = self.n.dot(h).clamp(0., 1.);
         let a2 = m.alpha2;
@@ -155,23 +188,30 @@ impl<'a> Surface<'a> {
             (p * m.p_spec + c * INV_PI * (1. - m.p_spec)) * (1. - m.trans),
         )
     }
-    fn bounce(&self, front: bool, s: &mut Stream) -> Option<(V, V, f32)> {
+    fn bounce(&self, front: bool, s: &mut Stream) -> Option<(V, V, f32, bool)> {
         let m = self.m;
+        if m.p_spec == 0. {
+            let wi = Frame::new(self.n).world(disk(s.pair()));
+            let pdf = self.n.dot(wi) * INV_PI;
+            return (pdf >= EPS).then_some((wi, m.base, pdf, true));
+        }
         if m.trans > 0. && s.scalar() < m.trans {
             let eta = if front { 1. / m.ior } else { m.ior };
             let k = 1. - eta * eta * (1. - self.cos * self.cos);
             let f0 = ((1. - eta) / (1. + eta)).powi(2);
             if k <= 0. || s.scalar() < f0 + (1. - f0) * (1. - self.cos).powi(5) {
-                return Some((self.n * (2. * self.cos) - self.wo, V::ONE, FAR));
+                return Some((self.n * (2. * self.cos) - self.wo, V::ONE, FAR, false));
             }
             return Some((
                 self.n * (eta * self.cos - k.sqrt()) - self.wo * eta,
                 m.base * (eta * eta),
                 FAR,
+                false,
             ));
         }
         let frame = Frame::new(self.n);
-        let wi = if s.scalar() < m.p_spec {
+        let specular = s.scalar() < m.p_spec;
+        let wi = if specular {
             // Sample the projected visible normal disk of the stretched microsurface.
             let v = frame.local(self.wo);
             let vh = V(m.alpha * v.0, m.alpha * v.1, v.2).unit();
@@ -198,7 +238,7 @@ impl<'a> Surface<'a> {
         if pdf < EPS {
             return None;
         }
-        Some((wi, brdf * (1. / pdf), pdf))
+        Some((wi, brdf * (1. / pdf), pdf, !specular))
     }
 }
 
@@ -410,6 +450,7 @@ mod area {
 
 pub struct Scene<'a> {
     pub mesh: Mesh<'a>,
+    pub programs: &'a [[f32; 8]],
     pub mats: Vec<Material>,
     pub lights: Lights,
     pub cam: &'a [f32; 24],
@@ -458,6 +499,7 @@ impl Scene<'_> {
         let mut throughput = V::ONE;
         let mut sum = V::ZERO;
         let mut prev_pdf = 0.;
+        let mut diffuse_ray = false;
         for depth in 0..=self.bounces {
             let hit = self.mesh.trace::<false>(&ray, min_t, max_t);
             if depth > 0 {
@@ -474,7 +516,25 @@ impl Scene<'_> {
                 if depth == 0 && c[15] != 0. {
                     return (V::ZERO, 0.);
                 }
-                sum = sum + throughput * V::of(&c[16..]);
+                let mut environment = V::of(&c[16..]);
+                let sky = self.mats.len();
+                if !self.programs.is_empty() && self.programs[sky][1] > 0. {
+                    if diffuse_ray && self.programs[sky][5] != 0. {
+                        break;
+                    }
+                    let ctx = crate::procedural::Context {
+                        incoming: -ray.d,
+                        n: -ray.d,
+                        p: ray.d,
+                        camera: depth == 0,
+                        z: 0.,
+                        base: environment,
+                    };
+                    if let Some(color) = crate::procedural::run(self.programs, sky, ctx).1 {
+                        environment = color;
+                    }
+                }
+                sum = sum + throughput * environment;
                 break;
             };
             let tri = &self.mesh.raw[h.index];
@@ -507,6 +567,29 @@ impl Scene<'_> {
             if n.dot(ray.d) > -1e-5 {
                 n = geom
             }
+            let shaded;
+            let mut emission = m.emit;
+            if !self.programs.is_empty() && self.programs[id][1] > 0. {
+                let ctx = crate::procedural::Context {
+                    n,
+                    incoming: -ray.d,
+                    p,
+                    z: (p - origin).dot(forward).abs(),
+                    camera: depth == 0,
+                    base: m.base,
+                };
+                let (base, emit) = crate::procedural::run(self.programs, id, ctx);
+                if self.programs[id][4] != 0. {
+                    shaded = m.lambert(base.unwrap_or(V::ZERO));
+                    m = &shaded;
+                } else if let Some(color) = base {
+                    shaded = m.recolor(color);
+                    m = &shaded;
+                }
+                if let Some(color) = emit {
+                    emission = color;
+                }
+            }
             if GUIDED && depth == 0 {
                 *guide = crate::adaptive::Guide {
                     normal: n,
@@ -520,9 +603,13 @@ impl Scene<'_> {
                         },
                 };
             }
+            if m.p_spec == 0. && m.base.max() == 0. {
+                sum = sum + throughput * emission;
+                break;
+            }
             let surf = Surface::new(m, n, -ray.d);
             let offset = geom * (3e-6 * (1. + p.abs().max()));
-            let mut local = m.emit;
+            let mut local = emission;
             if m.trans < 1. {
                 // For several lights use a single, weighted reservoir of
                 // unoccluded contributions. A chosen candidate with probability
@@ -550,7 +637,7 @@ impl Scene<'_> {
                         chosen = (wi, dist, contribution, weight);
                     }
                 };
-                let packets = if self.exact_shadows {
+                let packets = if self.exact_shadows || m.p_spec == 0. {
                     &[][..]
                 } else {
                     &self.lights.packets[..]
@@ -608,7 +695,7 @@ impl Scene<'_> {
             if depth == self.bounces {
                 break;
             }
-            let Some((wi, weight, pdf)) = surf.bounce(front, &mut stream) else {
+            let Some((wi, weight, pdf, diffuse)) = surf.bounce(front, &mut stream) else {
                 break;
             };
             if wi.dot(geom) <= 0. && m.trans == 0. {
@@ -632,6 +719,7 @@ impl Scene<'_> {
             };
             ray = Ray::new(start, wi);
             prev_pdf = pdf;
+            diffuse_ray = diffuse;
             min_t = 0.;
             max_t = FAR;
         }

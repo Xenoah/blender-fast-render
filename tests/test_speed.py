@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gl import scene
 
 def run():
-    assert blender_fast_render.bl_info['version']==(6,3,3)
+    assert blender_fast_render.bl_info['version']==(6,3,4)
     print('Testing',blender_fast_render.__file__)
     d=scene()
     d.update(reuse_bvh=True, samples=12)

@@ -9,9 +9,9 @@ root = Path(__file__).resolve().parent.parent
 src = root / "blender_fast_render"
 dist = root / "dist"
 dist.mkdir(exist_ok=True)
-out = dist / "blender-fast-render-6.3.3-Blender-x64.zip"
+out = dist / "blender-fast-render-6.3.4-Blender-x64.zip"
 files = [src / name for name in (
-    "__init__.py", "engine.py", "export.py", "cpu.py", "gl.py", "pathtrace.comp",
+    "__init__.py", "engine.py", "viewport.py", "programs.py", "export.py", "cpu.py", "gl.py", "pathtrace.comp",
     "nvidia.py", "vulkan.py", "temporal.py", "dlss.py", "bin/libastra.so", "bin/astra.dll",
 )]
 notices = list((src / "licenses").glob("*"))

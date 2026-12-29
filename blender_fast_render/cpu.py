@@ -18,7 +18,7 @@ def library():
         raise RuntimeError("blender-fast-render requires Linux or Windows")
     dll = C.CDLL(str(Path(__file__).resolve().parent / 'bin' / filename))
     dll.astra_version.restype = C.c_uint32
-    if dll.astra_version() != 0x06030301:
+    if dll.astra_version() != 0x06030401:
         raise RuntimeError("Mismatched blender-fast-render library. Reinstall the complete Blender add-on")
     return dll
 
@@ -56,8 +56,7 @@ def clear_cache():
         fn()
 
 
-def render(data, progress):
-    lib = library()
+def prepare(data):
     w, h = data['w'], data['h']
     tri, mat, light = [_rows(data[k], n) for k, n in [('tri', 24), ('mat', 12), ('light', 16)]]
     cam = _rows(np.reshape(data['cam'], (1, 24)), 24)
@@ -77,10 +76,20 @@ def render(data, progress):
     if any(not 0 <= int(v) <= 0xffffffff for v in fields) or not 0 < w*h <= 268435456:
         raise ValueError("Invalid scene dimensions or render settings")
     config = np.asarray(fields, dtype=np.uint32)
+    programs = data.get('programs')
+    programs = np.empty((0,8),np.float32) if programs is None or not len(programs) else _rows(programs,8)
+    return config,cam,tri,mat,light,uv,tex,programs
+
+
+def render(data, progress):
+    lib = library()
+    config,cam,tri,mat,light,uv,tex,programs=prepare(data)
+    w,h=data['w'],data['h']
+    mode=int(config[12])
     output = np.empty((h, w, 4), dtype=np.float32)
     fn = lib.astra_render
     stats = np.zeros(3, np.uint64)
-    fn.argtypes = [C.c_void_p] * 8 + [_CALLBACK, C.c_void_p]
+    fn.argtypes = [C.c_void_p] * 8 + [_CALLBACK, C.c_void_p, C.c_void_p, C.c_size_t]
     fn.restype = C.c_int
     errors = []
 
@@ -92,7 +101,7 @@ def render(data, progress):
             errors.append(exc)
             return 1
 
-    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, uv, tex, output)), check, stats.ctypes.data)
+    status = fn(*(a.ctypes.data for a in (config, cam, tri, mat, light, uv, tex, output)), check, stats.ctypes.data, programs.ctypes.data, len(programs))
     if errors:
         raise errors[0]
     if status == 1:

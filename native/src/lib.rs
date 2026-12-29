@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 mod bvh;
 mod history;
+mod preview;
+mod procedural;
 #[no_mangle]
 pub extern "C" fn astra_clear_cache() {
     bvh::clear_cache();
@@ -12,7 +14,7 @@ mod math;
 mod sampling;
 #[no_mangle]
 pub extern "C" fn astra_version() -> u32 {
-    0x06030301
+    0x06030401
 }
 /// # Safety
 /// `tri` must address n rows, `nodes` must have space for 2*n rows and
@@ -46,6 +48,7 @@ use tiles::{Plan, Progress};
 /// have the indicated row count. UV rows are per triangle and optional
 /// if n_texels=0. Cache bits 0/1 enable BVH and fixed-sample reuse, respectively. The disjoint writable output has w*h rows.
 /// Optional stats must be writable and disjoint, three u64 values.
+/// Programs supplies program_count rows of eight f32, or null for zero rows.
 /// Progress runs only on the caller's thread and must not unwind.
 #[no_mangle]
 pub unsafe extern "C" fn astra_render(
@@ -59,6 +62,8 @@ pub unsafe extern "C" fn astra_render(
     output: *mut [f32; 4],
     progress: Option<Progress>,
     stats: *mut [u64; 3],
+    programs: *const [f32; 8],
+    program_count: usize,
 ) -> i32 {
     if config.is_null()
         || camera.is_null()
@@ -116,6 +121,17 @@ pub unsafe extern "C" fn astra_render(
             }
             Some(atlas)
         };
+        if program_count > 4_194_304 || (program_count > 0 && programs.is_null()) {
+            return -6;
+        }
+        let programs = if program_count == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(programs, program_count)
+        };
+        if !procedural::valid(programs, nm as usize) {
+            return -6;
+        }
         let workers = if threads == 0 {
             std::thread::available_parallelism()
                 .map_or(1, usize::from)
@@ -126,6 +142,7 @@ pub unsafe extern "C" fn astra_render(
         let lights = std::slice::from_raw_parts(light, nl as usize);
         let saved = if mode == 0 && cache & 2 != 0 {
             history::Frame::start(history::Inputs {
+                programs,
                 config: *config,
                 camera: &*camera,
                 tri: tris,
@@ -142,6 +159,7 @@ pub unsafe extern "C" fn astra_render(
         let (mesh, reused) = bvh::Mesh::cached(tris, cache & 1 != 0, workers);
         let build_us = started.elapsed().as_micros() as u64;
         let scene = Scene {
+            programs,
             mesh,
             atlas,
             exact_shadows: exact != 0,

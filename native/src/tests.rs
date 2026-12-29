@@ -39,6 +39,8 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
             out.as_mut_ptr(),
             None,
             std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
         )
     };
     assert_eq!(result, 0);
@@ -49,7 +51,7 @@ fn render(threads: u32, tile: u32) -> Vec<[f32; 4]> {
 fn abi_layout() {
     assert_eq!(std::mem::size_of::<V>(), 12);
     assert_eq!(std::mem::size_of::<bvh::Node>(), 32);
-    assert_eq!(astra_version(), 0x06030301);
+    assert_eq!(astra_version(), 0x06030401);
 }
 #[test]
 fn parallel_slab_clipping_and_nearest() {
@@ -136,6 +138,8 @@ fn ffi_rejects_invalid_metadata_and_cancel() {
             out.as_mut_ptr(),
             Some(cancel),
             std::ptr::null_mut(),
+            std::ptr::null(),
+            0,
         )
     };
     let mut t = triangle(0., 0.);
@@ -149,6 +153,7 @@ fn empty_and_transparent() {
     let mut cam = camera();
     cam[15] = 1.;
     let scene = Scene {
+        programs: &[],
         mesh: Mesh::new(&[]),
         mats: vec![],
         lights: Default::default(),
@@ -202,6 +207,8 @@ fn adaptive_modes_are_reproducible() {
                 out.as_mut_ptr(),
                 None,
                 &mut stats,
+                std::ptr::null(),
+                0,
             )
         };
         assert_eq!(status, 0);

@@ -227,6 +227,7 @@ static PREVIOUS: Mutex<Option<Cache>> = Mutex::new(None);
 pub fn clear_cache() {
     *PREVIOUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
+#[derive(Clone)]
 pub struct Mesh<'a> {
     nodes: Arc<Vec<Wide>>,
     packets: Arc<Vec<Packet>>,
@@ -475,7 +476,7 @@ impl<'a> Mesh<'a> {
     pub fn new(raw: &'a [[f32; 24]]) -> Self {
         Self::parallel(raw, 1)
     }
-    fn parallel(raw: &'a [[f32; 24]], workers: usize) -> Self {
+    pub(super) fn parallel(raw: &'a [[f32; 24]], workers: usize) -> Self {
         let (nodes, order) = build_with(raw, workers);
         let mut packed = Vec::with_capacity(nodes.len() / 3);
         if !nodes.is_empty() {

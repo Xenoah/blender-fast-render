@@ -33,6 +33,7 @@ pub struct Inputs<'a> {
     pub lights: &'a [[f32; 16]],
     pub uv: &'a [[f32; 6]],
     pub atlas: &'a [[f32; 4]],
+    pub programs: &'a [[f32; 8]],
     pub materials: &'a [[f32; 12]],
 }
 
@@ -67,6 +68,7 @@ impl Frame {
             bytes(input.lights),
             bytes(input.uv),
             bytes(input.atlas),
+            bytes(input.programs),
         ];
         let size: usize = parts.iter().map(|p| p.len()).sum();
         let cost = size

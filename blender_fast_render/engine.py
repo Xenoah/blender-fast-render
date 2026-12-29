@@ -7,7 +7,7 @@ import traceback
 import bpy
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
 
-from . import cpu, dlss, export, gl, temporal, vulkan
+from . import cpu, dlss, export, gl, temporal, viewport, vulkan
 
 ID = 'ASTRA_ULTRA'
 _status = {}
@@ -41,6 +41,13 @@ def check(device, refresh=False, scene=None):
     return _status[device]
 
 
+def _redraw_previews(self, context):
+    # Blender property updates can run outside the active viewport.
+    scene = self.id_data
+    if scene:
+        scene.update_tag()
+
+
 class AstraOptions(bpy.types.PropertyGroup):
     device: EnumProperty(
         name="Device", default='CPU', items=[
@@ -51,7 +58,7 @@ class AstraOptions(bpy.types.PropertyGroup):
             ('DLSS', "RTX + DLSS SR · Optional", "Requires a separately built NVIDIA NGX adapter"),
         ])
     color_source: EnumProperty(
-        name="Color Source", default='MATERIAL', items=[
+        name="Color Source", update=_redraw_previews, default='MATERIAL', items=[
             ('MATERIAL', "Material", "Read shader colors, supported node links and textures"),
             ('VIEWPORT', "Viewport", "Use the material Viewport Display color"),
             ('OBJECT', "Object", "Use the object Viewport Display color")])
@@ -62,6 +69,10 @@ class AstraOptions(bpy.types.PropertyGroup):
     seed: IntProperty(name="Seed", default=42, min=0)
     threads: IntProperty(name="Threads", default=0, min=0, max=256,
                          description="0 detects available parallelism")
+    preview_width: IntProperty(name="Preview Size", update=_redraw_previews, default=512, min=128, max=2048,
+        description="Maximum length of the larger preview dimension in pixels")
+    preview_samples: IntProperty(name="Preview Samples", update=_redraw_previews, default=8, min=1, max=4096)
+    preview_bounces: IntProperty(name="Preview Bounces", update=_redraw_previews, default=2, min=0, max=32)
     tile: IntProperty(name="Tile Size", default=16, min=4, max=128)
     sampling: EnumProperty(
         name="CPU Sampling", default='FIXED', items=[
@@ -86,6 +97,22 @@ class ASTRA_OT_probe(bpy.types.Operator):
     def execute(self, context):
         ready, message = check(context.scene.astra.device, True, context.scene)
         self.report({'INFO' if ready else 'WARNING'}, message)
+        return {'FINISHED'}
+
+
+class ASTRA_OT_preview(bpy.types.Operator):
+    bl_idname = "astra.live_preview"
+    bl_label = "Live Preview · CPU"
+    bl_description = "Switch the largest 3D viewport to Rendered shading. Press Z to switch back"
+
+    def execute(self, context):
+        areas = [a for a in context.screen.areas if a.type == 'VIEW_3D']
+        if not areas:
+            self.report({'WARNING'}, "Open a 3D viewport first")
+            return {'CANCELLED'}
+        area = max(areas, key=lambda a: a.width*a.height)
+        area.spaces.active.shading.type = 'RENDERED'
+        area.tag_redraw()
         return {'FINISHED'}
 
 
@@ -144,6 +171,11 @@ class ASTRA_PT_render(bpy.types.Panel):
             if a.device=='CPU' and not adaptive:
                 ui.prop(a,'incremental')
         ui.prop(context.scene.render, 'film_transparent')
+        live = ui.box()
+        live.operator('astra.live_preview', icon='SHADING_RENDERED')
+        live.prop(a, 'preview_width')
+        live.prop(a, 'preview_samples')
+        live.prop(a, 'preview_bounces')
 
 
 class AstraEngine(bpy.types.RenderEngine):
@@ -151,6 +183,16 @@ class AstraEngine(bpy.types.RenderEngine):
     bl_label = 'blender-fast-render'
     bl_use_preview = False
     bl_use_shading_nodes_custom = False
+
+    def view_update(self, context, depsgraph):
+        if hasattr(self, '_live'):
+            self._live.invalidate()
+        self.tag_redraw()
+
+    def view_draw(self, context, depsgraph):
+        if not hasattr(self, '_live'):
+            self._live = viewport.Preview()
+        self._live.draw(self, context, depsgraph)
 
     def render(self, depsgraph):
         start = time.perf_counter()
@@ -245,7 +287,7 @@ class AstraEngine(bpy.types.RenderEngine):
                 dlss.shutdown()
 
 
-_CLASSES = (AstraOptions, AstraEngine, ASTRA_OT_probe, ASTRA_PT_render)
+_CLASSES = (AstraOptions, AstraEngine, ASTRA_OT_probe, ASTRA_OT_preview, ASTRA_PT_render)
 
 
 def register():
@@ -273,6 +315,7 @@ def register():
 
 
 def unregister():
+    viewport.shutdown()
     temporal.clear()
     dlss.shutdown()
     cpu.clear_cache()
