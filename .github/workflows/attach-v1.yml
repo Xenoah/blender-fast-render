@@ -1,0 +1,58 @@
+name: Attach verified Blender archives to existing releases
+
+on:
+  push:
+    branches: [release-assets]
+    paths: [.github/workflows/attach-v1.yml]
+
+permissions: {}
+
+jobs:
+  attach:
+    if: github.repository == 'Xenoah/blender-fast-render' && github.event.before == '5c93fb01e1e34679c374ca8eb623fb85ccbd56a0' && github.event.forced == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Verify the 19 immutable files without executing their contents
+        shell: bash
+        run: |
+          set -eu
+          cat > expected.txt <<'SUMS'
+          2f1d94da2cc9067ce4e50bf7ebfd36a563b21705eb9299f05066def9e121e325  v0.1.0/Astra6.3-Ultra-Blender-x64.zip
+          24dc9f2305a5ac0bc9cf02e761e89fb9c73ec85d5b2bbba2553b5ba54f0e98f1  v0.1.0/Astra6.3-Ultra-Source-Git.zip
+          7906684c9b6a7883443144ddf9e9dc7e17d5ede36bf56283200fbcdb5f173b41  v0.1.0/SHA256SUMS.txt
+          7a60d8a9e97d7f4efb8611688ea7274982402a585993689de886b95ecd70300e  v0.2.0/Astra6.3-Ultra-6.3.1-Blender-x64.zip
+          09470099ad43cfded46f9a8e5debf04e626cc1aa7de001b9477b949adf601e4c  v0.2.0/Astra6.3-Ultra-6.3.1-Source-Git.zip
+          1c8f3a51b29b0664e6d6c0ca035cdd7c1dfe52207e0751afacf4593c35125559  v0.2.0/SHA256SUMS.txt
+          c5e45fa51e6e43c5f235bf71c36e2649bf453de054ec1916670d0fed41980d60  v0.3.0/Astra6.3-Ultra-6.3.2-Blender-x64.zip
+          9d200b4704e19e7d329218017cad2c8c0f9b9ff2a5d34ed9bd42077bf2bba042  v0.3.0/Astra6.3-Ultra-6.3.2-Source-Git.zip
+          ba81721e3d53385d3e3ae0d7b0a91b5ebbea1e8989e585cf220d90c7fd7d6449  v0.3.0/SHA256SUMS.txt
+          6e510cb42bfff8890658a594ff4ca3c525777963ddecd076bcfd1392e15adb77  v0.4.0/SHA256SUMS.txt
+          7730d1b281d93920669446343d8ceffd6edb287055ad8e942d83695fe87ef820  v0.4.0/blender-fast-render-6.3.3-Blender-x64.zip
+          9c7e7029f73f7aa42d45e01e3e64b2798a48d36e6a4b2ee04740d08360e39439  v0.4.0/blender-fast-render-6.3.3-Source-Git.zip
+          bda1bd4fc5d19fd9b3efacb7ca4c3298ed76afbed92c7d14407d45567d1d04b7  v0.5.0/SHA256SUMS.txt
+          79bfa598de4a50126c6f319d743d9e4d1d478d4b19bed04c4b92b87639081366  v0.5.0/blender-fast-render-6.3.4-Blender-x64.zip
+          c514b80e274b7d034091f1ff9eaba268397ecadb0892ad5f07712ae57c208a4a  v0.5.0/blender-fast-render-6.3.4-Source-Git.zip
+          49ba72764fe612d1925636efd4730b6ba2c1764648c7deb0c0db1da24e904867  v1.0.0/SHA256SUMS.txt
+          cefe35920220b8f205c75c2288c9f3119b037878bfffea55d3a52a2e6b7b567d  v1.0.0/blender-fast-render-1.0.0-Blender-x64.zip
+          2fc9b606cf33c74f42a7b8ece1f242606bf4414cbd26f495680d5dda8fbc752e  v1.0.0/blender-fast-render-1.0.0-Release-Notes.md
+          dd2cfefbc87f3b29a9b31b2d14aec54bbdd5fdb81b1c116a839da6b25aa7a687  v1.0.0/blender-fast-render-1.0.0-Source-Git.zip
+          SUMS
+          while read -r digest path; do
+            curl --fail --silent --show-error --location --retry 2 --create-dirs "https://raw.githubusercontent.com/Xenoah/blender-fast-render/5c93fb01e1e34679c374ca8eb623fb85ccbd56a0/$path" -o "$path"
+          done < expected.txt
+          sha256sum -c expected.txt
+      - name: Attach only to existing tags, without replacing any assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: Xenoah/blender-fast-render
+        shell: bash
+        run: |
+          set -eu
+          for tag in v0.1.0 v0.2.0 v0.3.0 v0.4.0 v0.5.0 v1.0.0; do
+            gh release upload "$tag" "$tag"/*
+            gh release download "$tag" --dir "verify/$tag"
+            for f in "$tag"/*; do cmp "$f" "verify/$f"; done
+          done
